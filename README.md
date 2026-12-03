@@ -187,7 +187,7 @@ ACL_extraModels = "{
 load("/path/to/allegro-claude/skill/allegro_claude.il")
 ```
 
-The allegro MCP server is plumbed in automatically through `session/new`'s `mcpServers` field, so no extra agent-side config is needed for SKILL tool access. Authentication is the agent's responsibility: if it advertises any `authMethods`, the panel surfaces a hint and stops -- run the agent's own auth flow (e.g. `my-acp-cli login`) outside Allegro, then start the session.
+The allegro MCP server is plumbed in through `session/new`'s `mcpServers` field. Agents that forward it need no extra configuration; agents that ignore it need the server configured on their own side -- see `examples/pi/` for a worked example. Authentication is the agent's responsibility: an agent that advertises `authMethods` is still allowed to open a session, and a real auth failure surfaces as a `session/new` error. Run the agent's login flow (e.g. `my-acp-cli login`) outside Allegro first when needed.
 
 ## Files
 
@@ -198,6 +198,11 @@ Contains the code, prompts, etc that would get shipped to users.
 ### test/
 
 Contains scripts to help with testing.
+
+### examples/
+
+Per-agent wiring recipes that live outside the shipped skill, e.g.
+`examples/pi/` for the pi + `pi-acp` setup.
 
 ### README.md (this file)
 

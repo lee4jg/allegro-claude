@@ -1,0 +1,26 @@
+; Example: register pi as allegro-claude's agent via the pi-acp adapter.
+;
+;   npm install -g pi-acp
+;   cp examples/pi/allegro.ilinit ~/pcbenv/allegro.ilinit
+;   cp examples/pi/acl_pi_acp.sh ~/pcbenv/ && chmod +x ~/pcbenv/acl_pi_acp.sh
+;
+; Adjust the three paths below, then start Allegro and run `claude`.
+
+ACL_extraModels = "{
+  'pi': {'label':'Pi (ACP)',
+         'driver':'/home/USER/pcbenv/acl_pi_acp.sh',
+         'model':'oneapi/deepseek-flash',
+         'context':200000}
+}"
+
+load("/path/to/allegro-claude/skill/allegro_claude.il")
+
+; Optional: open the agent panel a few seconds after startup and send the
+; value of ACL_AUTOSTART as the first prompt.
+procedure(ACL_autostartCB(@rest args)
+  when(and(axlGetDrawingName() null(ACL_form))
+    ACL_openPanel(getShellEnvVar("ACL_AUTOSTART")))
+  t)
+
+when(getShellEnvVar("ACL_AUTOSTART")
+  axlUIWTimerAdd(nil 3000 t 'ACL_autostartCB))

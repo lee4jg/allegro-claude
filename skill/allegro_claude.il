@@ -1920,7 +1920,7 @@ procedure(ACL_codexHandleRequest(id method params)
 
 procedure(ACL_codexSendResult(id result)
   ; Send a JSON-RPC response payload back to codex.
-  let(((wire strcat(ACL_jsonObj(list("id" id) list("result" result)) "\n")))
+  let(((wire strcat(ACL_jsonObj(list("jsonrpc" "2.0") list("id" id) list("result" result)) "\n")))
     when(ACL_enableRawLog
       let(((fp outfile(strcat(ACL_homeDir "raw.log") "a")))
         when(fp fprintf(fp ">>> %s" wire) close(fp))))
@@ -2345,7 +2345,8 @@ procedure(ACL_acpAllocRpcId()
 procedure(ACL_acpSend(method paramsObj @optional id)
   ; id present -> request, id absent -> notification.
   let((envelope wire)
-    envelope = list(list("method" method)
+    envelope = list(list("jsonrpc" "2.0")
+                    list("method" method)
                     list("params" paramsObj))
     when(id envelope = cons(list("id" id) envelope))
     wire = strcat(ACL_jsonVal(envelope) "\n")
@@ -2355,7 +2356,7 @@ procedure(ACL_acpSend(method paramsObj @optional id)
     ipcWriteProcess(ACL_proc wire)))
 
 procedure(ACL_acpSendResult(id result)
-  let(((wire strcat(ACL_jsonObj(list("id" id) list("result" result)) "\n")))
+  let(((wire strcat(ACL_jsonObj(list("jsonrpc" "2.0") list("id" id) list("result" result)) "\n")))
     when(ACL_enableRawLog
       let(((fp outfile(strcat(ACL_homeDir "raw.log") "a")))
         when(fp fprintf(fp ">>> %s" wire) close(fp))))
@@ -2505,6 +2506,11 @@ procedure(ACL_acpMaybeSetModel(sessionResult)
 
 procedure(ACL_acpProcessLine(line)
   prog((parsed method params id result errBody)
+    ; debug: mirror every received ACP line when ACL_ACP_TRACE is set
+    when(getShellEnvVar("ACL_ACP_TRACE")
+      let(((fp outfile(strcat(ACL_homeDir "raw.log") "a")))
+        fprintf(fp "<<< %s\n" line)
+        close(fp)))
     parsed = ACL_jParse(line)
     unless(parsed return(nil))
     parsed = car(parsed)
@@ -2589,17 +2595,10 @@ procedure(ACL_acpHandleResponse(id result errBody)
       ACL_acpInitialized = t
       ACL_acpAgentCaps = ACL_jGet(result "agentCapabilities")
       ACL_acpAuthMethods = ACL_jGet(result "authMethods")
-      ; Authentication flows live outside Allegro -- surface a hint
-      ; and bail when methods are advertised.
-      if(and(ACL_acpAuthMethods listp(ACL_acpAuthMethods)
-             ACL_acpAuthMethods)
-        progn(
-          ACL_appendChat(strcat(
-            "\n[ACP agent requires authentication. "
-            "Run any required auth flow for your agent outside "
-            "Allegro, then restart this session.]\n"))
-          ACL_setStatus("Auth required"))
-        ACL_acpIssueSession()))
+      ; Some agents advertise login methods even when they are already
+      ; authenticated (OpenCode, pi-acp). Open a session anyway; a real
+      ; auth failure surfaces as a session/new error.
+      ACL_acpIssueSession())
     (null(ACL_acpSessionStarted)
       ; session/new and session/fork return a fresh sessionId; the
       ; load/resume responses omit it and just resume the resumeId
@@ -2800,8 +2799,20 @@ procedure(ACL_acpMaybeRouteAllegro(upd)
           (title or(ACL_jGet(upd "title") ""))
           (rawInput ACL_jGet(upd "rawInput"))
           (status ACL_jGet(upd "status"))
-          (bareTool when(pcreMatchp(ACL_acpAllegroTailRe title)
-            pcreSubstitute(ACL_acpAllegroTailRe "\\1")))
+          (bareTool or(
+            when(pcreMatchp(ACL_acpAllegroTailRe title)
+              pcreSubstitute(ACL_acpAllegroTailRe "\\1"))
+            ; Some agents omit the title on later updates. Infer the
+            ; tool from its input schema shape so dispatch still fires.
+            let(((code ACL_jGet(rawInput "code")))
+              (cond
+                (code "allegro_execute")
+                (ACL_jGet(rawInput "edits") "allegro_multi_edit_file")
+                (ACL_jGet(rawInput "old_string") "allegro_edit_file")
+                (and(ACL_jGet(rawInput "path") ACL_jGet(rawInput "content"))
+                  "allegro_write_file")
+                (ACL_jGet(rawInput "path") "allegro_read_file")
+                (t nil)))))
           (already and(ACL_nonEmpty(toolId)
                        member(toolId ACL_acpHandedToolCalls)))
           (readyToDispatch or(equal(status "in_progress")
@@ -3016,7 +3027,7 @@ procedure(ACL_handleToolCall(block)
         ACL_writeFileAtomic(
           sprintf(nil "%s/tool_%s.req" ACL_sessionLogDir toolId)
           ACL_jsonObj(
-            list("name" ACL_stripMcpPrefix(toolName))
+            list("name" ACL_normalizeAllegroTool(ACL_stripMcpPrefix(toolName)))
             list("arguments" or(input nil)))))
       ; Pre-flight allegro_execute through the reader-only syntax
       ; check. Bad-syntax calls fail the same way whether the user
