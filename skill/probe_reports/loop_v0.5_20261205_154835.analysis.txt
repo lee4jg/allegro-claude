@@ -1,0 +1,100 @@
+report: /home/leejg/allegro-claude/skill/probe_reports/loop_v0.5_20261205_154835.json
+pair lines parsed: 12140  bad: 0
+diff-net dumped (g<=25): 10453  same-net dumped: 1687
+U5 case domain dn=1 g<=20: 6747
+
+--- gap histogram dn=1 (dump thr 25) ---
+  gap [ 5,10):    404 (case domain)
+  gap [10,15):   2709 (case domain)
+  gap [15,20):   3495 (case domain)
+  gap [20,25):   2638
+  gap [25,30):   1207
+
+--- modal |dx|,|dy| vectors among dn=1 g<=20 (0.5 buckets, top 15) ---
+  |dxdy|=(   0.0,  31.5)  x2313
+  |dxdy|=(  31.5,   0.0)  x2222
+  |dxdy|=(  39.5,   0.0)  x386
+  |dxdy|=(   0.0,  39.5)  x351
+  |dxdy|=(   0.0,  40.0)  x278
+  |dxdy|=(  40.0,   0.0)  x211
+  |dxdy|=(  19.5,   0.0)  x126
+  |dxdy|=(   0.0,  19.5)  x110
+  |dxdy|=(  35.0,   0.0)  x61
+  |dxdy|=(  16.0,   0.0)  x58
+  |dxdy|=(   0.0,  16.0)  x55
+  |dxdy|=(   0.0,  35.0)  x26
+  |dxdy|=(  25.5,   0.0)  x20
+  |dxdy|=(  51.0,  10.0)  x18
+  |dxdy|=(  16.0,  38.0)  x18
+
+--- U5 case domain split (grid = matches top modal vector +/-0.5) ---
+  grid:     6137
+  non-grid: 610
+  non-grid share: 9.0%
+
+--- case-domain readability ---
+  nets both readable:  5745/6747
+  refdes both resolved:6747/6747
+  nA empty (unnamed net) count: 634
+
+--- mega-pad-involving pairs (center dist > 45) ---
+  dn=1 g<=25 cd>45: 1651
+  case-domain cd>45: 353  cd<=45: 6394
+  non-grid case-domain cd>45: 353  cd<=45: 257
+  mega pair refdes (first 500): {('J25', 'J25'): 83, ('J295', 'J295'): 40, ('U37', 'U37'): 28, ('U30', 'U30'): 28, ('U29', 'U29'): 28}
+
+--- U5 pilot feasible pool (non-grid dn=1 g<=20, nets readable, normal pads) ---
+  count: 220
+
+--- non-grid case-domain pairs (dn=1 g<=20): top offsets ---
+  |dxdy|=(   0.0,  16.0)  x55
+  |dxdy|=(   0.0,  35.0)  x26
+  |dxdy|=(  25.5,   0.0)  x20
+  |dxdy|=(  51.0,  10.0)  x18
+  |dxdy|=(  16.0,  38.0)  x18
+  |dxdy|=(  10.0,  51.0)  x18
+  |dxdy|=(  19.0,  38.0)  x15
+  |dxdy|=(   0.5,  38.0)  x15
+  |dxdy|=(  32.0,  38.0)  x15
+  |dxdy|=(  47.5,  38.0)  x15
+  |dxdy|=(  63.5,  38.0)  x15
+  |dxdy|=(   0.0,  15.5)  x12
+  |dxdy|=(  29.0,  29.0)  x12
+  |dxdy|=(  58.5,  29.5)  x10
+  |dxdy|=(  58.5,  10.0)  x9
+
+--- non-grid case-domain sample (first 12) ---
+  g= 10.10 dxdy=(   53.15,  -24.41) cd=  58.49 A=(  1189.67, -1544.55) nA=GND_EARTH_CPLD_UART nB=? rA=J295 rB=J295
+  g= 10.10 dxdy=(   53.15,   24.41) cd=  58.49 A=(  1189.67, -1861.09) nA=GND_EARTH_CPLD_UART nB=? rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,   -9.84) cd=  52.12 A=(  1164.08, -1609.32) nA= nB= rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,    9.85) cd=  52.12 A=(  1164.08, -1609.32) nA= nB=GND rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,   -9.84) cd=  52.12 A=(  1164.08, -1629.00) nA= nB= rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,    9.84) cd=  52.12 A=(  1164.08, -1629.00) nA= nB= rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,    9.85) cd=  52.12 A=(  1164.08, -1648.69) nA=USB_VBUS_CPLD_UART nB= rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,   -9.84) cd=  52.12 A=(  1164.08, -1668.37) nA= nB= rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,    9.84) cd=  52.12 A=(  1164.08, -1668.37) nA= nB=USB_VBUS_CPLD_UART rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,   -9.84) cd=  52.12 A=(  1164.08, -1688.06) nA=USB1_D-_CPLD_UART nB=USB1_D+_CPLD_UART rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,    9.85) cd=  52.12 A=(  1164.08, -1688.06) nA=USB1_D-_CPLD_UART nB= rA=J295 rB=J295
+  g= 13.78 dxdy=(   51.18,   -9.84) cd=  52.12 A=(  1164.08, -1707.74) nA=USB1_D+_CPLD_UART nB=USB1_D-_CPLD_UART rA=J295 rB=J295
+
+--- same-net dumped: top offsets ---
+  |dxdy|=(  31.5,  31.5)  x351
+  |dxdy|=(   0.0,  31.5)  x321
+  |dxdy|=(  31.5,   0.0)  x320
+  |dxdy|=(  50.0,   0.0)  x75
+  |dxdy|=(  35.0,   0.0)  x43
+  |dxdy|=(  40.0,   0.0)  x36
+  |dxdy|=(   0.0,  19.5)  x35
+  |dxdy|=(   0.0,  40.0)  x35
+
+--- exact gap value popularity dn=1 g<=20 (top 10) ---
+  gap= 15.50  x2172
+  gap= 11.50  x1392
+  gap= 11.49  x899
+  gap= 19.37  x658
+  gap= 18.04  x350
+  gap= 20.00  x139
+  gap=  7.75  x113
+  gap= 13.78  x92
+  gap= 11.88  x90
+  gap= 15.00  x83

@@ -24,6 +24,17 @@
 ;;         L9 补 pinA->bBox / sym->pins / etchChildren / net->branches / 受控 airgap。
 ;;   L10 = 紧邻对普查（gap <= 阈值），判定本板能否直接用于 U5 案例生成。
 ;;         **v0.2 只覆盖 PINS**（pin-to-pin），cline / shape / via 间距未覆盖。
+;; v0.4 增量：
+;;   L10 = 全板普查重写（U5 v0.12 第 0 步数据补全）：v0.3 的 5 窗口 x FirstN(60) 采样
+;;         只覆盖 107/6413 pins 且只留 top5，无法回答"非栅格对占比"。v0.4 选全板 PINS、
+;;         按 x 升序 sortcar + dx 提前剪枝，gap <= ACL_lpDumpThr 的对逐对 dump（同网封顶
+;;         ACL_lpSameNetCap），预筛半径由全板实测最大 padR 推导。栅格分类/直方图/案例
+;;         过滤（dn=1 且 gap<=20）全部离线做，SKILL 侧只 dump 原始数据。
+;; v0.5 增量：
+;;   L10 = 普查修正：pin refdes 改走 parent->refdes（v0.4 的 component->refdes 几乎全 "?"，
+;;         与 ACL_geoObjRefdes 同型的 parent 优先 + component 回退）；预筛封顶 120 -> 400
+;;         （maxPadR 133.86 时 v0.4 被截到 145，巨型焊盘远距对漏采；实测扫描 68s，解封可控）；
+;;         同网 dump 封顶 1000 -> 2000（本板全量 1687，不再截断）。
 
 ACL_lpOutFile = "/tmp/opencode/geo_probe/loop_report.json"
 ACL_lpAcc = nil
@@ -58,6 +69,15 @@ ACL_lpOnlyGates = car(errset(ACL_lpOnlyGates))
 ACL_lpPinFar = nil
 ACL_lpPinFarSrc = nil
 ACL_lpGapThr = 20.0
+
+;; v0.4 L10 全板普查用
+ACL_lpDumpThr = 25.0     ;; dump 阈值：比案例阈值(20)宽 5 mil，留分布边界可见性；案例域离线按 20 过滤
+ACL_lpSameNetCap = 2000  ;; 同网对 dump 封顶（防同网阵列撑爆报告）；本板全量 1687 < 2000，不截断
+ACL_lpL10Iter = 0        ;; 以下为扫描统计（ACL_lpAnchorScan2 与 ACL_lpL10 共享的文件级计数器）
+ACL_lpL10Calls = 0
+ACL_lpL10GapBad = 0
+ACL_lpL10Occ = 0
+ACL_lpL10Same = 0
 
 ;; ---------------------------------------------------------------- 基础工具
 
@@ -312,7 +332,7 @@ defun(ACL_lpEmitReport ()
     fprintf(port "{\n")
     fprintf(port "  \"meta\": {\n")
     fprintf(port "    \"script\": \"geo_probe_loop.il\",\n")
-    fprintf(port "    \"version\": \"loop_v0.3\",\n")
+    fprintf(port "    \"version\": \"loop_v0.5\",\n")
     fprintf(port "    \"time_start\": \"%s\",\n" ACL_lpTimeStart)
     fprintf(port "    \"design_name\": \"%s\",\n" ACL_lpDesignName)
     fprintf(port "    \"units_raw\": \"%s\",\n" ACL_lpUnitsRaw)
@@ -784,21 +804,6 @@ defun(ACL_lpVisVerdict (row)
   )
 )
 
-defun(ACL_lpInsTop (tops item)
-  let( (out inserted)
-    out = nil
-    inserted = nil
-    foreach(x tops
-      when(!inserted && car(item) < car(x)
-        out = cons(item out)
-        inserted = t)
-      out = cons(x out)
-    )
-    unless(inserted out = cons(item out))
-    ACL_lpFirstN(reverse(out) 5)
-  )
-)
-
 ;; ---------------------------------------------------------------- L9 属性级可见性矩阵（A' 边界）
 
 defun(ACL_lpL9 ()
@@ -835,44 +840,6 @@ defun(ACL_lpL9 ()
         ACL_lpPS("A' rule" "A' survives only if pinA->bBox or airgap(pinA,pinFar) is VISIBLE; if both STALE, A' can only verify that the move happened, never a clearance -> drop A' and verify after commit (architecture B)")
       )
     )
-  )
-)
-
-defun(ACL_lpCountStr (lst key)
-  let( (n)
-    n = 0
-    foreach(x lst when(equal(x key) n = n + 1))
-    n
-  )
-)
-
-;; 单 anchor 扫描：候选集合来自窗口已选中的 pin 列表（不再二次 axlAddSelectBox——
-;; 空框会抛错，实测导致 104/107 anchor 失败）。先用 xy 距离平方预筛，再对候选调 axlAirGap。
-;; 返回 (status out)：status = nil 表示正常，否则是失败步骤码（S1..S6）。
-;; 每一步单独 errset —— 目的是定位"哪一步抛错"，而不是让整段被外层 errset 吞掉。
-;; S1 anchor->xy / S2 候选->xy / S3 距离计算 / S4 axlAirGap / S5 gap 形态 / S6 net 比较
-defun(ACL_lpAnchorScan (a pl prefR2)
-  let( (out gap sn e dx dy d2)
-    out = nil
-    foreach(e pl
-      unless(equal(car(a) car(e))
-        dx = xCoord(cadr(a)) - xCoord(cadr(e))
-        dy = yCoord(cadr(a)) - yCoord(cadr(e))
-        d2 = dx * dx + dy * dy
-        when(d2 <= prefR2
-          gap = errset(axlAirGap(car(a) car(e)))
-          when(gap && car(gap) && listp(car(gap)) && length(car(gap)) >= 3 && numberp(caddr(car(gap)))
-            sn = errset(equal(car(a)->net car(e)->net))
-            out = cons(list(caddr(car(gap))
-                            if(sn && !car(sn) then 1 else 0)
-                            sprintf(nil "%L" cadr(a))
-                            sprintf(nil "%L" cadr(e)))
-                       out)
-          )
-        )
-      )
-    )
-    out
   )
 )
 
@@ -985,134 +952,223 @@ defun(ACL_lpL9b ()
 )
 
 ;; ---------------------------------------------------------------- L10 紧邻对普查（U5 案例来源）
+;;
+;; v0.4 全板普查（U5 v0.12 协议第 0 步数据补全）。v0.3 的 5 窗口 x FirstN(60) 采样只覆盖
+;; 107/6413 pins、只留 top5，无法回答"非栅格对占比是否 >= 50%"。v0.4：
+;;   1) 选全板 PINS（axlAddSelectAll，无窗口无截断）；
+;;   2) 预取 xy 与 padR（pin->bBox 半宽/半高较大者，圆盘近似），按 x 升序 sortcar；
+;;   3) 逐锚点扫描：dx > prefR 即停（升序保证其后元素只会更远），中心距 <= prefR 才调
+;;      axlAirGap（C 调用是运行时间主导项）；
+;;   4) prefR = ACL_lpDumpThr + 2*maxPadR（全板实测），封顶 400（安全上限防病态 padR
+;;      拖垮运行时间）；封顶命中会 dump 警告行（巨型焊盘的远距对可能漏采）；
+;;   5) gap <= ACL_lpDumpThr 的对逐对 dump 一行（label "pair N"，含 gap/dn/dxdy/xy/net/
+;;      refdes）；同网对封顶 ACL_lpSameNetCap，异网对不封顶；
+;;   6) 排序扫描保证每个无序对恰访问一次 —— 去重无需离线做；
+;;   7) 栅格分类/直方图/案例过滤（gap<=20 且 dn=1）全部离线做，SKILL 侧只 dump 原始数据；
+;;   8) 每 1000 锚点增量落盘（合成门条目 + EmitReport），单锚点 errset 隔离防崩。
+
+;; v0.5 pin 的 refdes：先 parent（symbol）->refdes，失败再 component->refdes。
+;; 与 ACL_geoObjRefdes(allegro_claude.il) 同型 —— v0.4 直接走 pin->component->refdes
+;; 几乎全 "?"，parent 路径才是有效路径。
+defun(ACL_lpPinRefdes (p)
+  let( (r par c)
+    r = nil
+    par = errset(p->parent)
+    when(par && car(par)
+      r = car(errset(car(par)->refdes))
+    )
+    unless(r && stringp(r)
+      c = errset(p->component)
+      when(c && car(c)
+        r = car(errset(car(c)->refdes))
+      )
+    )
+    if(r && stringp(r) then r else "?")
+  )
+)
+
+;; v0.4 单对记录：一行字符串。net/refdes 读取失败记 "?"（errset 捕获，不中断）。
+defun(ACL_lpPairRec (ap op ax ay ox oy dx dy g dn)
+  let( (r na nb ra rb)
+    r = car(errset(ap->net->name))
+    na = if(r && stringp(r) then r else "?")
+    r = car(errset(op->net->name))
+    nb = if(r && stringp(r) then r else "?")
+    ra = ACL_lpPinRefdes(ap)
+    rb = ACL_lpPinRefdes(op)
+    sprintf(nil "g=%L dn=%d dxdy=(%L %L) A=(%L %L) B=(%L %L) nA=%s nB=%s rA=%s rB=%s"
+            g dn dx dy ax ay ox oy na nb ra rb)
+  )
+)
+
+;; v0.4 单锚点扫描：restL 为按 x 升序的 (x y obj) 列表（仅含锚点之后的元素）。
+;; 返回该锚点的记录列表，每项 (dn 记录字符串)；统计走文件级计数器 ACL_lpL10*。
+defun(ACL_lpAnchorScan2 (ax ay ap restL prefR)
+  let( (out e ox oy op dx dy d2 stop gres g sn)
+    out = nil
+    e = restL
+    stop = nil
+    while(e && !stop
+      ox = car(car(e))
+      oy = cadr(car(e))
+      op = caddr(car(e))
+      ACL_lpL10Iter = ACL_lpL10Iter + 1
+      dx = ox - ax
+      when(dx > prefR stop = t)
+      unless(stop
+        dy = oy - ay
+        d2 = dx * dx + dy * dy
+        when(d2 <= prefR * prefR
+          ACL_lpL10Calls = ACL_lpL10Calls + 1
+          gres = errset(axlAirGap(ap op))
+          if(gres && car(gres) && listp(car(gres)) && length(car(gres)) >= 3 && numberp(caddr(car(gres)))
+            then
+            g = caddr(car(gres))
+            ACL_lpL10Occ = ACL_lpL10Occ + 1
+            when(g <= ACL_lpDumpThr
+              sn = errset(equal(ap->net op->net))
+              if(sn && !car(sn) then
+                out = cons(list(1 ACL_lpPairRec(ap op ax ay ox oy dx dy g 1)) out)
+                else
+                ACL_lpL10Same = ACL_lpL10Same + 1
+                when(ACL_lpL10Same <= ACL_lpSameNetCap
+                  out = cons(list(0 ACL_lpPairRec(ap op ax ay ox oy dx dy g 0)) out)
+                )
+              )
+            )
+            else
+            ACL_lpL10GapBad = ACL_lpL10GapBad + 1
+          )
+        )
+        e = cdr(e)
+      )
+    )
+    reverse(out)
+  )
+)
 
 defun(ACL_lpL10 ()
-  let( (bb x1 y1 x2 y2 w h cx cy centers c win pins pl p pv ot anchors a wres ares it st
-        nAnchor nOcc nDiff nErr nSkipXY nNonPin nOk nZero nWinEmpty selTypes minG tops t0 c1 prefR2 stepCnt done u)
-    ACL_lpPS("purpose" "close-pair census for U5 case generation (gap <= threshold)")
-    ACL_lpPS("limitation" "PINS only (pin-to-pin). cline / shape / via gaps NOT covered in v0.2 - U5 cases will miss those classes")
-    ACL_lpP("threshold (design units)" ACL_lpGapThr)
+  let( (selres pins pl p pv pxy bres bbx w h padR maxPadR prefR capPrefR
+         selTypes r nNoBB a ax ay ap restL ares rc pairIdx nAnchor nOk nErr
+         nDiffDump nSel elapsed t0 c1)
+    ACL_lpPS("purpose" "full-board close-pair census for U5 case generation, complete dump for offline grid classification")
+    ACL_lpPS("method" "select ALL pins, sort by x ascending, per-anchor scan with early break on dx, per-pair axlAirGap, one probe line per dumped pair")
+    ACL_lpP("case threshold (design units)" ACL_lpGapThr)
+    ACL_lpP("dump threshold (design units)" ACL_lpDumpThr)
+    ACL_lpP("same-net dump cap" ACL_lpSameNetCap)
     unless(ACL_lpDesign
       ACL_lpPS("verdict" "skipped - no design")
     )
     when(ACL_lpDesign
-      bb = ACL_lpDesign->bBox
-      x1 = xCoord(car(bb))
-      y1 = yCoord(car(bb))
-      x2 = xCoord(cadr(bb))
-      y2 = yCoord(cadr(bb))
-      w = (x2 - x1) / 8.0
-      h = (y2 - y1) / 8.0
-      cx = (x1 + x2) / 2.0
-      cy = (y1 + y2) / 2.0
-      centers = list(list(cx cy)
-                     list(cx - 2.0 * w cy - 2.0 * h)
-                     list(cx + 2.0 * w cy - 2.0 * h)
-                     list(cx - 2.0 * w cy + 2.0 * h)
-                     list(cx + 2.0 * w cy + 2.0 * h))
-      nAnchor = 0
-      nOcc = 0
-      nDiff = 0
-      nErr = 0
-      nSkipXY = 0
-      nOk = 0
-      nZero = 0
-      nWinEmpty = 0
-      selTypes = nil
-      minG = nil
-      tops = nil
-      ;; 预筛半径 = 2 * 阈值（xy 中心距），用以补偿 pad/shape 半径
-      prefR2 = (2.0 * ACL_lpGapThr) * (2.0 * ACL_lpGapThr)
-      ACL_lpP("xy prefilter radius (center distance)" 2.0 * ACL_lpGapThr)
       t0 = cputime()
-      foreach(c centers
-        win = ACL_lpExpand(list(c c) w)
-        ;; errset 成功 -> 非 nil 列表（可能是 (nil)）；errset 失败 -> nil。
-        ;; "窗口选择抛错" 与 "窗口内没有对象" 是两回事，必须分开计数。
-        wres = errset(ACL_lpSelBox("PINS" win))
-        if(wres then
-          pins = car(wres)
-          unless(pins
-            nWinEmpty = nWinEmpty + 1
-            ;; 分开测：axlAddSelectBox 自己抛错了吗？还是 add 正常但 axlGetSelSet 返回 nil？
-            axlClearSelSet()
-            axlSetFindFilter(?enabled list("NOALL" "PINS") ?onButtons list("NOALL" "PINS"))
-            ares2 = errset(axlAddSelectBox(win))
-            ACL_lpP(strcat("empty-window addSelectBox RAISED @ " sprintf(nil "%L" c)) null(ares2))
-            ACL_lpP(strcat("empty-window getSelSet count after add @ " sprintf(nil "%L" c))
-                    car(errset(length(axlGetSelSet()))))
-          )
-          ACL_lpP(strcat("window pins @ " sprintf(nil "%L" c)) length(pins))
-          ;; 预取 xy（一次），后续只做算术比较
-          pl = nil
-          foreach(p pins
-            pv = errset(p->xy)
-            if(pv && car(pv) then
-              pl = cons(list(p car(pv)) pl)
-              else
-              nSkipXY = nSkipXY + 1
-            )
-          )
-          pl = reverse(pl)
-          ACL_lpP(strcat("window pins with xy @ " sprintf(nil "%L" c)) length(pl))
-          ;; 选集里实际有哪些 objType —— 用来验证 find filter 没有混入非 pin 对象
-          foreach(p pins
-            ot = car(errset(p->objType))
-            when(ot && !member(ot selTypes) selTypes = cons(ot selTypes))
-          )
-          anchors = ACL_lpFirstN(pl 60)
-          foreach(a anchors
-            nAnchor = nAnchor + 1
-            ;; 逐 anchor 隔离：单个 pin 出错不会中断普查，且能定位到具体对象
-            ;; errset 成功时返回 (result)；result 为 nil 时返回 (nil)——**非 nil 的列表**。
-            ;; 因此"是否抛错"必须判 ares 本身，不能判 car(ares)：后者把
-            ;; "扫描成功但该 anchor 没有近邻对"误判成错误。
-            ares = errset(ACL_lpAnchorScan(a pl prefR2))
-            if(ares then
-              nOk = nOk + 1
-              foreach(it car(ares)
-                nOcc = nOcc + 1
-                when(cadr(it) == 1 nDiff = nDiff + 1)
-                if(null(minG) then minG = car(it) else when(car(it) < minG minG = car(it)))
-                tops = ACL_lpInsTop(tops it)
-              )
-              unless(car(ares)
-                nZero = nZero + 1
-              )
-              else
-              nErr = nErr + 1
-              stepCnt = cons("S0-untrapped" stepCnt)
-            )
-          )
-          else
-          nErr = nErr + 1
-          ACL_lpPS(strcat("window select ERROR @ " sprintf(nil "%L" c))
-                   "axlAddSelectBox / selection raised")
-        )      )
-      c1 = cputime()
-      ACL_lpP("anchors scanned" nAnchor)
-      ACL_lpP("anchors OK (errset returned non-nil)" nOk)
-      ACL_lpP("anchors OK with zero close pairs" nZero)
-      ACL_lpP("anchor failure step S0-untrapped (real errors)" ACL_lpCountStr(stepCnt "S0-untrapped"))
-      ACL_lpP("windows with empty selection (no raise)" nWinEmpty)
-      ACL_lpP("selected object types seen" selTypes)
-      ACL_lpP("non-pin objects dropped from selections" nNonPin)
-      ACL_lpP("anchors skipped (nil xy)" nSkipXY)
-      ACL_lpP("isolated errors (anchor or window)" nErr)
-      done = nil
-      foreach(u stepCnt
-        unless(member(u done)
-          done = cons(u done)
-          ACL_lpP(strcat("anchor failure step " u) ACL_lpCountStr(stepCnt u))
+      ACL_lpL10Iter = 0
+      ACL_lpL10Calls = 0
+      ACL_lpL10GapBad = 0
+      ACL_lpL10Occ = 0
+      ACL_lpL10Same = 0
+      selres = errset(ACL_lpSelKind("PINS"))
+      if(selres then
+        pins = car(selres)
+        nSel = length(pins)
+        ACL_lpP("pins selected (axlAddSelectAll)" nSel)
+        ;; 选集类型抽查（first 20）：验证 find filter 没有混入非 pin 对象
+        selTypes = nil
+        foreach(p ACL_lpFirstN(pins 20)
+          r = car(errset(p->objType))
+          when(r && !member(r selTypes) selTypes = cons(r selTypes))
         )
+        ACL_lpP("selected objTypes (first 20 sampled)" selTypes)
+        ;; 预取 xy 与 padR（一次），后续只做算术比较
+        pl = nil
+        nNoBB = 0
+        maxPadR = 0.0
+        foreach(p pins
+          pv = errset(p->xy)
+          if(pv && car(pv) then
+            pxy = car(pv)
+            bres = errset(p->bBox)
+            padR = 0.0
+            if(bres && car(bres) && listp(car(bres)) && length(car(bres)) >= 2 then
+              bbx = car(bres)
+              w = (xCoord(cadr(bbx)) - xCoord(car(bbx))) / 2.0
+              h = (yCoord(cadr(bbx)) - yCoord(car(bbx))) / 2.0
+              padR = max(w h)
+              else
+              nNoBB = nNoBB + 1
+            )
+            when(padR > maxPadR maxPadR = padR)
+            pl = cons(list(xCoord(pxy) yCoord(pxy) p) pl)
+          )
+        )
+        ACL_lpP("pins with xy (anchors)" length(pl))
+        ACL_lpP("pins skipped (nil xy)" nSel - length(pl))
+        ACL_lpP("pins without bBox (padR=0)" nNoBB)
+        ACL_lpP("max padR measured (pin bBox half-extent)" maxPadR)
+        ;; 预筛半径：dump 阈值 + 两个 padR；封顶防巨型焊盘拖垮运行时间
+        capPrefR = 400.0
+        prefR = ACL_lpDumpThr + 2.0 * maxPadR
+        when(prefR > capPrefR
+          ACL_lpPS("prefilter warning" strcat("maxPadR " sprintf(nil "%L" maxPadR)
+                                              " -> prefR wanted " sprintf(nil "%L" prefR)
+                                              " capped at " sprintf(nil "%L" capPrefR)
+                                              " : mega-pad far pairs may be missed"))
+          prefR = capPrefR
+        )
+        ACL_lpP("xy prefilter radius (center distance)" prefR)
+        ;; 按 x 升序排序（提前剪枝的前提）；排序扫描保证每个无序对恰访问一次
+        pl = sortcar(pl 'lessp)
+        a = pl
+        nAnchor = 0
+        nOk = 0
+        nErr = 0
+        nDiffDump = 0
+        pairIdx = 0
+        while(a
+          ax = car(car(a))
+          ay = cadr(car(a))
+          ap = caddr(car(a))
+          restL = cdr(a)
+          nAnchor = nAnchor + 1
+          ;; 逐 anchor 隔离：单个 pin 出错不会中断普查，且能定位到具体对象
+          ares = errset(ACL_lpAnchorScan2(ax ay ap restL prefR))
+          if(ares then
+            nOk = nOk + 1
+            foreach(rc car(ares)
+              pairIdx = pairIdx + 1
+              when(car(rc) == 1 nDiffDump = nDiffDump + 1)
+              ACL_lpPS(sprintf(nil "pair %d" pairIdx) cadr(rc))
+            )
+            else
+            nErr = nErr + 1
+            ACL_lpPS(sprintf(nil "anchor error #%d" nErr)
+                     sprintf(nil "anchor scan raised after pair %d" pairIdx))
+          )
+          when(mod(nAnchor 1000) == 0
+            elapsed = cputime() - t0
+            ACL_lpPS("progress" sprintf(nil "anchors=%d pairs=%d elapsed=%Ls" nAnchor pairIdx elapsed))
+            ;; 增量落盘：把进行中的门合成临时条目写进报告再摘掉，崩了也有已 dump 的对
+            ACL_lpGates = cons(list("L10" "close_pair_census_U5" ACL_lpGateAcc nil) ACL_lpGates)
+            errset(ACL_lpEmitReport())
+            ACL_lpGates = cdr(ACL_lpGates)
+          )
+          a = cdr(a)
+        )
+        c1 = cputime()
+        ACL_lpP("anchors scanned" nAnchor)
+        ACL_lpP("anchors OK" nOk)
+        ACL_lpP("anchor scan errors (errset nil)" nErr)
+        ACL_lpP("inner iterations (early-break scan)" ACL_lpL10Iter)
+        ACL_lpP("airgap calls" ACL_lpL10Calls)
+        ACL_lpP("airgap invalid results" ACL_lpL10GapBad)
+        ACL_lpP("occurrences within prefilter (valid gap)" ACL_lpL10Occ)
+        ACL_lpP("pairs dumped (all)" pairIdx)
+        ACL_lpP("pairs dumped diff-net" nDiffDump)
+        ACL_lpP("same-net pairs within dump threshold" ACL_lpL10Same)
+        ACL_lpP("scan cputime s" c1 - t0)
+        ACL_lpPS("verdict key" "offline: U5 case domain = dn=1 and gap <= 20; classify grid vs non-grid from dxdy/xy; complete census - no sampling, dedup-free by construction")
+        else
+        ACL_lpPS("select error" "axlAddSelectAll / selection raised")
       )
-      ACL_lpP("pair occurrences (pin-pin counted twice)" nOcc)
-      ACL_lpP("occurrences on DIFFERENT nets" nDiff)
-      ACL_lpP("min gap" minG)
-      ACL_lpP("top5 smallest (gap diffNet xyA xyB)" tops)
-      ACL_lpP("scan cputime s" c1 - t0)
-      ACL_lpPS("verdict key" "if min gap > threshold (i.e. zero close pairs), this board cannot supply U5 cases - need another board or manufactured close pairs")
-      ACL_lpPS("note" "different-net occurrences are the U5-relevant class; unique pair count ~= occurrences / 2 for pin-pin")
     )
   )
 )

@@ -3485,6 +3485,9 @@ procedure(ACL_progressCancelled()
   ; Returns t if the user has requested cancellation (Esc / traffic
   ; light) since the progress context began. Safe to call between
   ; ticks when an inner sub-loop needs its own escape check.
+  ; NOTE: errset collapses an axlCancelTest() raise to nil, i.e.
+  ; "not cancelled" (fail-open). A broken cancel API lets the loop keep
+  ; running instead of aborting; it is not treated as a cancel request.
   and(ACL_progressActive car(errset(axlCancelTest()))))
 
 procedure(ACL_progressTick(@key (count 1) (failed 0))
@@ -3504,6 +3507,9 @@ procedure(ACL_progressTick(@key (count 1) (failed 0))
                 zerop(mod(ACL_progressDone ACL_progressTickInterval))
                 ACL_progressDone >= ACL_progressTotal)
           ACL_progressDraw(failed)))
+      ; errset collapses an axlCancelTest() raise to nil, and (not nil)=t
+      ; means "continue" here: an API failure silently disables
+      ; cancellation (fail-open), it is not reported as a cancel request.
       not(car(errset(axlCancelTest()))))))
 
 procedure(ACL_progressEnd(@key (cancelled nil) (failed 0))
