@@ -1,0 +1,157 @@
+{
+  "meta": {
+    "script": "geo_probe_gates.il",
+    "version": "gates_v14.6",
+    "time_start": "Dec  4 13:07:51 2026",
+    "design_name": "nil",
+    "units_raw": "("mils" 1 10)",
+    "raw_convention": "raw = sprintf %L of return value; ERRSET marker = eval raised error inside errset",
+    "gate16_17_skeleton_bytes": "pending - requires ACL_geoBuildEnvelope"
+  },
+  "prelude": [
+{"label":"nets count","raw":"0"},
+{"label":"SYMBOLS selcount","raw":"0"},
+{"label":"TEXTS selcount","raw":"0"},
+{"label":"SHAPES selcount","raw":"0"},
+{"label":"CLINES selcount","raw":"0"},
+{"label":"VIAS selcount","raw":"0"},
+{"label":"SameNetP1/P2 captured","raw":"(nil nil)"},
+{"label":"PINS selcount","raw":"0"},
+{"label":"design->?","raw":"(drcs drcState objType padstacks symbols symdefs readOnly bBox components compdefs nets xnet bus diffpair matchgroup module netclass netGroup groups ecsets waived text pins designOutline keepinPlace keepinRoute koGroup zone prop)"},
+{"label":"axlDBGetDesignUnits()","raw":"("mils" 1 10)"},
+{"label":"design->name","raw":"nil"}
+  ],
+  "gates": [
+    {"gate": 1, "name": "axlAirGap_modes", "error": null, "probes": [
+{"label":"samples","raw":""pinA/pinB missing""}
+    ]},
+    {"gate": 2, "name": "design_units", "error": null, "probes": [
+{"label":"axlMKS2UU(1.0mil)","raw":"1.0"},
+{"label":"axlMKSStr2UU(1.0mil)","raw":""1 MIL""},
+{"label":"units type","raw":"list"},
+{"label":"axlDBGetDesignUnits()","raw":"("mils" 1 10)"}
+    ]},
+    {"gate": 3, "name": "mks_converters", "error": null, "probes": [
+{"label":"axlMKS2UU(mil)","raw":"nil"},
+{"label":"axlMKS2UU(abc)","raw":"nil"},
+{"label":"axlMKS2UU(0.2mm)","raw":"7.9"},
+{"label":"axlMKSStr2UU(1mil)","raw":""1 MIL""},
+{"label":"axlMKSStr2UU(0.0001mm)","raw":""0 MIL""},
+{"label":"axlMKSStr2UU(abc)","raw":"nil"},
+{"label":"axlMKSStr2UU(0mm)","raw":""0 MIL""},
+{"label":"axlMKSStr2UU(0.2mm)","raw":""7.9 MIL""}
+    ]},
+    {"gate": 4, "name": "pinsOfNet", "error": null, "probes": [
+{"label":"design->nets count","raw":"0"}
+    ]},
+    {"gate": 5, "name": "rotation_scan", "error": null, "probes": [
+{"label":"rotated comp","raw":""none found""},
+{"label":"rotation values first 500","raw":"nil"},
+{"label":"component count","raw":"0"}
+    ]},
+    {"gate": 6, "name": "box_overlap", "error": null, "probes": [
+{"label":"overlap reversed-corners","raw":"t"},
+{"label":"overlap contained","raw":"t"},
+{"label":"overlap partial","raw":"t"},
+{"label":"overlap gap","raw":"nil"},
+{"label":"overlap touching-edge","raw":"t"},
+{"label":"overlap identical","raw":"t"}
+    ]},
+    {"gate": 7, "name": "timing", "error": null, "probes": [
+{"label":"stringToTime(now) type","raw":"fixnum"},
+{"label":"getCurrentTime()","raw":""Dec  4 13:07:52 2026""},
+{"label":"consecutive cputime delta","raw":"0"},
+{"label":"cputime busyloop 200k","raw":"0"},
+{"label":"stringToTime delta over ipcSleep(1)","raw":"1"},
+{"label":"ipcSleep(1)","raw":"t"}
+    ]},
+    {"gate": 8, "name": "geoGetBBox", "error": null, "probes": [
+{"label":"getBBox 3pts","raw":"((0 0) (100 120))"},
+{"label":"getBBox 1pt","raw":"((10 20) (10 20))"},
+{"label":"getBBox reversed","raw":"((0 0) (100 50))"},
+{"label":"getBBox 2pts","raw":"((0 0) (100 50))"}
+    ]},
+    {"gate": 9, "name": "design_accessors", "error": null, "probes": [
+{"label":"selcount FIGURES","raw":"("FIGURES" 0)"},
+{"label":"selcount TEXTS","raw":"("TEXTS" 0)"},
+{"label":"selcount SYMBOLS","raw":"("SYMBOLS" 0)"},
+{"label":"selcount SHAPES","raw":"("SHAPES" 0)"},
+{"label":"selcount CLINES","raw":"("CLINES" 0)"},
+{"label":"selcount VIAS","raw":"("VIAS" 0)"},
+{"label":"selcount PINS","raw":"("PINS" 0)"},
+{"label":"design->?","raw":"(drcs drcState objType padstacks symbols symdefs readOnly bBox components compdefs nets xnet bus diffpair matchgroup module netclass netGroup groups ecsets waived text pins designOutline keepinPlace keepinRoute koGroup zone prop)"},
+{"label":"design->nets","raw":"0"},
+{"label":"design->ratTs","raw":"nil"},
+{"label":"design->vias","raw":"nil"},
+{"label":"design->pins","raw":"nil"},
+{"label":"design->comps","raw":"nil"},
+{"label":"design->components","raw":"0"}
+    ]},
+    {"gate": 10, "name": "layers", "error": null, "probes": [
+{"label":"axlDBGetLayerType(BOARD GEOMETRY)","raw":"nil"},
+{"label":"axlDBGetLayerType(ETCH)","raw":"nil"},
+{"label":"axlDBGetLayerType(TOP)","raw":""CONDUCTOR""},
+{"label":"axlXSectionLayerTypes()","raw":"("SURFACE" "CONDUCTOR" "DIELECTRIC" "PLANE" "MASK")"},
+{"label":"axlIsLayer(BOARD GEOMETRY)","raw":"nil"},
+{"label":"axlIsLayer(PIN)","raw":"nil"},
+{"label":"axlIsLayer(TOP)","raw":"nil"},
+{"label":"axlIsLayer(ETCH)","raw":"nil"},
+{"label":"axlLayerGet(TOP)","raw":"nil"},
+{"label":"axlLayerGet(ETCH)","raw":"nil"},
+{"label":"axlLayerGet(BOARD GEOMETRY)","raw":"nil"}
+    ]},
+    {"gate": 11, "name": "airgap_shape_cline", "error": null, "probes": [
+{"label":"samples","raw":""shapeA/clineA missing""}
+    ]},
+    {"gate": 12, "name": "cross_layer_via", "error": null, "probes": [
+
+    ]},
+    {"gate": 13, "name": "testpoint_props", "error": null, "probes": [
+{"label":"axlDBControl(teardrop)","raw":"nil"}
+    ]},
+    {"gate": 14, "name": "cns_spacing", "error": null, "probes": [
+{"label":"axlCNSDesignModeGet(nil)","raw":"(Package_to_Package_Spacing Package_to_Place_Keepin_Spacing Package_to_Place_Keepout_Spacing Package_to_Room_Spacing Thru_Pin_to_Route_Keepout_Spacing Minimum_Bonding_Wire_Length Maximum_Bonding_Wire_Length Pad_Pastemask_to_Pad_Pastemask_Spacing Negative_Plane_Islands Pad_Soldermask_Alignment Pad_Soldermask_to_Pad_Soldermask_Spacing Testpoint_Pad_to_Component_Spacing Testpoint_Location_to_Component_Spacing Testpoint_Under_Component Soldermask_to_Pad_and_Cline_Spacing Soldermask_to_Shape_Spacing SMD_Pin_Zone_Adherence Thru_Pin_Zone_Adherence Mechanical_Drill_Hole_to_Mechanical_Drill_Hole_Spacin...TRUNC"},
+{"label":"axlCNSGetSpacing('DEFAULT TOP line_line)","raw":"5.0"},
+{"label":"axlCNSGetSpacing(default TOP line_line)","raw":"nil"},
+{"label":"axlCNSGetSpacing(DEFAULT TOP line_line)","raw":"5.0"},
+{"label":"axlCNSGetSpacing(nil nil nil)","raw":"(bbvia_gap shape_shape bondpad_bondpad bondpad_shape bondpad_line pin_hole_pin_hole pin_hole_shape pin_hole_via pin_hole_pin pin_hole_line uvia_hole_uvia_hole uvia_hole_pin_hole uvia_hole_shape uvia_hole_via uvia_hole_pin uvia_hole_line bbvia_hole_uvia_hole bbvia_hole_bbvia_hole bbvia_hole_pin_hole bbvia_hole_shape bbvia_hole_via bbvia_hole_pin bbvia_hole_line thvia_hole_uvia_hole thvia_hole_bbvia_hole thvia_hole_thvia_hole thvia_hole_pin_hole thvia_hole_shape thvia_hole_via thvia_hole_pin thvia_hole_line hole_via hole_thrupin hole_hole hole_shape hole_line uvia_bondpad uvia_testvia uvia_uvia ...TRUNC"}
+    ]},
+    {"gate": 15, "name": "rev_counters_write", "error": null, "probes": [
+{"label":"delete tmp obj","raw":"nil"},
+{"label":"createText R0-string SILKSCREEN_TOP","raw":"nil"},
+{"label":"delete tmp obj","raw":"nil"},
+{"label":"createText R0-symbol OUTLINE","raw":"nil"},
+{"label":"delete tmp obj","raw":"nil"},
+{"label":"revCount delta after create","raw":""revCount not numeric""},
+{"label":"createText R0-string OUTLINE","raw":"nil"},
+{"label":"design->bBox","raw":"((0.0 0.0) (21000.0 17000.0))"},
+{"label":"design->changeCount","raw":"nil"},
+{"label":"design->revCount","raw":"nil"},
+{"label":"design->rev","raw":"nil"}
+    ]},
+    {"gate": 16, "name": "isMirrored_flip", "error": null, "probes": [
+{"label":"design->bBox","raw":"((0.0 0.0) (21000.0 17000.0))"},
+{"label":"isMirrored t/nil/other/err first 800","raw":"(0 0 0 0)"},
+{"label":"gate16 skeleton bytes","raw":"pending - requires ACL_geoBuildEnvelope"}
+    ]},
+    {"gate": 17, "name": "rats_branches", "error": null, "probes": [
+{"label":"selcount RATSNESTS","raw":"("RATSNESTS" 0)"},
+{"label":"multiBranch net","raw":""none in first 300 nets""},
+{"label":"gate17 skeleton bytes","raw":"pending - requires ACL_geoBuildEnvelope"}
+    ]},
+    {"gate": 18, "name": "window_selection", "error": null, "probes": [
+{"label":"pinA bbox","raw":""missing - window tests skipped""},
+{"label":"pinA->bBox","raw":"nil"}
+    ]},
+    {"gate": 19, "name": "find_filter_restore", "error": null, "probes": [
+{"label":"axlGetFindFilter(t)","raw":"("RATSNESTS")"},
+{"label":"axlGetFindFilter()","raw":"("BONDSMART" "DYNTHEMALS" "RATSNESTS")"}
+    ]},
+    {"gate": 20, "name": "airgap_edge_cases", "error": null, "probes": [
+
+    ]},
+    {"gate": 21, "name": "airgap_invalid_args", "error": null, "probes": [
+{"label":"airgap(nil nil)","raw":"nil"}
+    ]}
+  ]
+}

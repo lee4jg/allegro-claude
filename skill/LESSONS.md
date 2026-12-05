@@ -269,3 +269,243 @@ SKILL's `:` infix for forming xy points fails when its operand is a function cal
 ## `when`/`if` reject chained-accessor expressions in some contexts
 `when(c->net && c->net->name == "X" ...)` may parse as not-a-function. Workaround: nest `when`s, or assign the chain to a local first.
 
+
+## `axlIsLayer`/`axlLayerGet` require the "class/subclass" form, not bare class names
+`axlIsLayer("ETCH")`, `axlIsLayer("TOP")`, `axlIsLayer("PIN")` all return nil, as do the same bare names passed to `axlLayerGet`. The full form works: `axlIsLayer("ETCH/TOP")` → t, `axlIsLayer("PIN/TOP")` → t, `axlIsLayer("BOARD GEOMETRY/OUTLINE")` → t, and `axlLayerGet("ETCH/TOP")` returns a subclass object with properties `(color pattern isEtch name objType parentName visible nextLayer drcPhotoType material fillinMaterial number thickness type userDefined)`. Verified on v1_allgroups.brd, gates_v14.7 run 20261204_133448.
+
+## `axlDBGetLayerType` takes stackup subclass names only
+`axlDBGetLayerType("TOP")` → "CONDUCTOR". Passing a class name (`"ETCH"`, `"BOARD GEOMETRY"`) or a non-stackup subclass (`"OUTLINE"`, `"SILKSCREEN_TOP"`) returns nil and logs "No match for subclass name". Valid type values come from `axlXSectionLayerTypes()` → `("SURFACE" "CONDUCTOR" "DIELECTRIC" "PLANE" "MASK")`. Use it only for XSection (stackup) layers, not for general class/subclass layer queries.
+
+## `axlDBCreateText` orientation must be copied from an existing text dbid
+A numeric third argument is interpreted as a text block number and rejected ("Not an axlTextOrientation defstruct - 0", same for 1) — the function returns nil. The reliable pattern: `axlTextOrientationCopy(car(axlDBGetDesign()->text))` produces a valid orientation, and `axlDBCreateText(str pt orient "BOARD GEOMETRY/OUTLINE")` then returns `(odbid nil)` (a list, not a bare dbid). `axlDeleteObject` on the created dbid returns t. Verified gates_v14.7 gate 15.
+
+## `design->text` is the text source when the TEXT find-filter selects nothing
+`axlSetFindFilter` with TEXT (singular; "TEXTS" is rejected as an unrecognized keyword) plus `axlAddSelectAll` selected 0 objects on v1_allgroups.brd, yet `axlDBGetDesign()->text` returned a long list of text dbids (objType "text"). If you need any text dbid — e.g. to copy a text orientation — go through `design->text`, not the selection.
+
+## Rotation and mirror state live on SYMBOL objects, not on `design->components` entries
+A component fetched via the SYMBOLS find-filter has objType "symbol" and carries real placement data: `rotation` = 180.0, `mirrorType` = "NO", `type` = "PACKAGE", `refdes` = "D25". The 1944 entries in `design->components` all returned nil for `rotation` (scanned 500) and nil for `isMirrored` (scanned 800) — these are logical component records without a placement transform. Also note `isMirrored` was nil even on the placed symbol; the mirror indicator is the `mirrorType` string, not `isMirrored`. Any flip/rotation logic must work on symbol objects.
+
+## SKILL clock granularity is one second — sub-second timing is impossible
+`cputime()` and `stringToTime(getCurrentTime())` both return fixnum seconds (verified by `type()`). A 3M-iteration `while` loop consumed 5 CPU seconds (~600k iterations/s), and `ipcSleep(2)` measured a wall delta of exactly 2. Consequences: (a) timeouts cannot be implemented as sub-second SKILL sleeps — calibrate by loop-iteration counts or use an external process watchdog; (b) any measured duration < 1s reads as 0.
+
+## A full-design window select costs about 1 second
+20 iterations of `axlClearSelSet()` + `axlAddSelectBox(design->bBox)` on PINS took 19 CPU seconds (~0.95s per pass, board: 1283 nets / 6413 pins / 16 layers). Pin-sized windows are effectively free (200 passes ≈ 0s). Budget window-scan loops accordingly: full-design selects are ~200x more expensive than small-window selects.
+
+## `axlAddSelectBox` accumulates; `axlSetFindFilter` enabled/onButtons lists are incremental
+Without an intervening `axlClearSelSet()`, two consecutive `axlAddSelectBox` calls returned 1 then 3 objects (second window alone = 2) — the selection set accumulates. Likewise, restoring a saved find-filter via `axlSetFindFilter(?enabled savedEnabled ?onButtons savedOn)` does not remove entries added since the save (VIAS remained in both lists after restore). Both lists are additive unless the enabled list starts with "NOALL". `axlGetFindFilter()` returns the full enabled list; `axlGetFindFilter(t)` returns the onButtons.
+
+## `axlAirGap` return shapes, by mode
+- default / `'enhanced` alone / `'overlap` alone / layer string alone → plain triple `((x1 y1) (x2 y2) gap)`.
+- layer string **and** `'enhanced` together → property list `(nil isEtch t layer1 "PIN/TOP" layer2 "PIN/TOP" location1 (…) location2 (…) airgap 35.0)`.
+- Same object twice → nil; invalid args (nil, net, text, component) → nil without raising; cross-class args like a BOARD GEOMETRY outline shape vs a cline → nil (pick an ETCH shape: `car(parseString(shape->layer "/")) == "ETCH"`).
+- A stray `nil` argument logs "*WARNING* (axlAirGap): Not a floating point number! - nil" but still returns nil.
+All verified gates_v14.7 gates 1/11/20/21.
+
+## `axlGeoIsBoxOverlap` counts touching edges as overlap
+Identical, touching-edge, partial, contained, and reversed-corner box pairs all return t; only a true gap returns nil. So a zero-clearance abutment is "overlap" — filter on gap distance afterwards if you need strict interior intersection.
+
+## `axlGeoGetBBox` accepts point lists only
+Point-list input normalizes reversed corners and a single point yields a degenerate box `((x y) (x y))`. Passing an object dbid raises an error inside errset — use `obj->bBox` for objects.
+
+## `axlCNSGetSpacing` is case-sensitive; nil args dump the catalog
+`axlCNSGetSpacing('DEFAULT "TOP" 'line_line)` and the all-string form return 3.5 (mils), while `"default"` lowercase returns nil. Calling with `(nil nil nil)` returns the full list of constraint type names (bbvia_gap, shape_shape, pin_hole_pin_hole, …) — a useful catalog probe. `axlCNSDesignModeGet(nil)` similarly lists all design mode names.
+
+## `axlMKSStr2UU` returns a string; `axlMKS2UU` returns a number
+`axlMKSStr2UU("0.2mm")` → "7.87 MIL" (string with unit suffix — parse before arithmetic), while `axlMKS2UU("0.2mm")` → 7.87. Small values round: `"0.0001mm"` → "0 MIL". Invalid input (`"abc"`, `"mil"`) returns nil. Design units come back as `("mils" 2 100)` from `axlDBGetDesignUnits()`.
+
+## `via->layer` and `pin->layer` are nil; layer info lives elsewhere
+Vias expose `startEnd` (the layer span) and `testPoint` but no `layer` property value; pins likewise. Shapes do carry `->layer` ("ETCH/TOP"). For a via's layers read `startEnd`; for a pin derive the layer from its padstack/parent symbol.
+
+## `testPoint` is a via/pin property, but all testpoint variants read nil on normal objects
+The via property list includes `testPoint` (not `isTestpoint`). On ordinary vias/pins every variant — `->testPoint`, `->isTestPoint`, `->isTestpoint` — returns nil without error. `axlDBControl("teardrop")` also returns nil.
+
+## Every net has exactly one branch; `->branches` is not a per-gap ratsnest split
+GND (2885 pins) reports `length(net->branches)` = 1, and no net among all 1283 had more than one branch. A branch dbid has properties `(objType parent net children prop)` with objType "branch"; its `children` list holds the connectivity members (pins/paths/vias). Do not treat branch count as a ratsnest-gap indicator on this board. The RATSNESTS find-filter keyword is accepted (`axlSetFindFilter` returns t) but selected 0 objects.
+
+## `axlPinsOfNet` modes are indistinguishable on a connected net
+`nil`, `t`, `'connected`, `'unconnected` all returned the identical 2885-pin list for GND, as did the net-name string form. objType of every returned element is "pin" — never "rat". Mode flags only matter on nets with unconnected pins.
+
+## SKILL `for` has a step-argument ambiguity — prefer `while` for counters
+`for(var start end body...)` with more than a few positional args can bind the first body expression as the optional step. A `while` loop with an explicit counter (`i = 0 while(i < n ...)`) avoids the ambiguity entirely.
+
+## 16.6 boards fail to open in SPB 24.10 until upreved
+Opening a 16.6-era .brd directly errors with SPMHDB-181 ("must be updated using DB Doctor") and leaves an empty design (all counts 0 — a silent failure mode that looks like a barren board). Run `allegro_uprev -overwrite` (or the dbdoctor flow) on a copy first; always probe on the copy, never the original.
+
+# Transactions, rollback, and uncommitted visibility (loop_v0.1 probe, 2026-12-04)
+
+Verified on a board copy (`uprev_working.brd`, 813 symbols / 6413 pins / 6909 vias), batch `-nographic`, all 7 gates ran with no errset errors; two independent runs differed only in dbid pointer addresses. Script: `skill/geo_probe_loop.il`; report: `skill/probe_reports/loop_v0.1_20261204_141623.json`.
+
+## Transaction rollback fully restores a moved symbol, and the dbid survives
+`axlTransformObject(sym ?move list(400:400) ?allOrNone t)` inside `axlDBTransactionStart()` then `axlDBTransactionRollback(mark)` restored `sym->xy`, `sym->bBox` and the moved pin's `->xy` exactly to baseline. After rollback `sym->?` still returns the full property list — **no `dbid:removed`**, so object handles obtained before the transaction stay usable. `axlDBTransactionRollback` returns `t` (it does have a success signal; `ACL_progressEnd` discards it).
+
+## Uncommitted geometry visibility is INCONSISTENT across APIs — this breaks "verify inside the transaction"
+With a symbol moved inside an **open, uncommitted** transaction:
+
+| read | in-transaction | after commit |
+|---|---|---|
+| `sym->xy` | **new** position | new |
+| `pinA->xy` (pin of that symbol) | **old** position | new |
+| window selection count + coordinate-sum fingerprint | **identical to baseline** | changed |
+| `axlAirGap(pinA pinB)` | identical to post-commit (nearest point sits at the new location) | same |
+
+So symbol attributes and `axlAirGap` appear to reflect uncommitted geometry, while pin attributes, `axlAddSelectBox` window selection, and any fingerprint built on them read the **old** geometry. This is worse than a clean yes/no limbo: a verification step inside the transaction gets mutually contradictory readings, and no single API can be trusted as the basis for a verdict. Plan verification **after commit**, or restrict in-transaction checks to attribute-level reads.
+
+## `axlTransformObject` can report success while moving nothing
+Moving a symbol outside the database extents: with `?allOrNone t` it returns `nil` and geometry is unchanged (atomic failure, no partial change); with `?allOrNone nil` it returns a **non-nil dbid while the geometry is unchanged** — a silent false success. Always pass `?allOrNone t`, and re-read geometry afterwards rather than trusting the return value.
+
+## `axlTransformObject` returns a single dbid, not a list
+Measured `listp(ret)` = nil for a single-object transform; the doc's RETURNS section says "list of transformed objects or nil" while SYNOPSIS says `==> lo_dbid/nil`. Trust the measurement (single dbid or nil). The doc also warns that transforming a segment gives it a **new owning path dbid**, so segment transforms invalidate handles.
+
+## Find filter and selection set do NOT revert on transaction rollback
+After disturbing the filter inside a transaction (`?enabled list("NOALL" "VIAS")` + `axlAddSelectAll`) and rolling back, `axlGetFindFilter()` still returned the disturbed list and `filter equals baseline` was nil; the selection set was left empty. Rollback covers DB writes only — save/restore of filter and selection is entirely the caller's responsibility (see the incremental-filter note above).
+
+## Allegro supports nested transaction marks and `axlDBTransactionOops`
+`axlDBTransactionStart()` returned 1, and a second call inside it returned 2 (nested marks work). `axlDBTransactionMark`, `axlDBTransactionOops`, `axlDBTransactionRollback` and `axlDBTransactionCommit` all returned `t`. The nesting refusal in `ACL_progressBegin` is a wrapper limitation, not an Allegro one — an action layer needing per-step undo must call `axlDBTransaction*` directly. Documented caveats: transactions are canceled when SKILL code terminates (they cannot survive across Allegro commands as an "undo" mechanism) and when a database is saved or opened.
+
+## DRC counts stayed 0 throughout, so post-rollback DRC freshness is unverified
+`axlDRCGetCount()` and a `DRCS` find-filter count were 0 at baseline, inside the transaction, immediately after rollback, and after `axlShellPost("drcupdate")` + `ipcSleep(8)`. The board has no violations and the test move created none, so this experiment produced **no signal** — post-rollback DRC consistency still needs a probe that actually creates a violation.
+
+## Re-measure latency: small windows are cheap, full-design windows are not
+200 small-window (`sym->bBox` expanded 500) `axlClearSelSet` + `axlAddSelectBox` passes cost 1 CPU second (~5 ms each); 20 full-design-bbox passes cost 22 CPU seconds (~1.1 s each, consistent with the earlier ~0.95 s measurement). Wall-clock deltas via `stringToTime(getCurrentTime())` read 0 for both — under the 1-second clock granularity they are useless; use `cputime()` plus iteration counts.
+
+## A content fingerprint detects changes only after commit
+A fingerprint over a window's pins (count + coordinate sums) changed after commit and returned to baseline after rollback, and a full-design fingerprint over 6413 pins cost 1 CPU second. Inside an open transaction it detected **nothing** (it is built on selection, which reads old geometry). Since `design->rev` / `revCount` / `changeCount` are all nil, a post-commit fingerprint is the only working freshness signal — and it must be computed outside any open transaction.
+
+# Cross-class in-transaction visibility and close-pair census (loop_v0.2 probe, 2026-12-04)
+
+Same board copy as loop_v0.1 (`uprev_working.brd`), batch `-nographic`, gates L9 / L9b / L10 all `error=None`. Script `skill/geo_probe_loop.il`; report `skill/probe_reports/loop_v0.2_*.json`.
+
+## In-transaction visibility is decided by the KIND of read, not by whether the change is visible
+With a symbol moved inside an open, uncommitted transaction: `sym->xy` and `sym->bBox` reflect the new position (the bBox delta was exactly the move vector, +400/+400), and `axlAirGap` reflects the new geometry for **every class tested** (pin↔pin, pin↔path, pin↔shape) — the in-transaction value was **bit-identical** to the post-commit value. Meanwhile `pin->xy`, `pin->bBox`, window-selection counts, fingerprints and `net->branches` all still read the OLD state. So "can I verify inside the transaction?" has no single answer: pick reads that are visible (airgap + symbol attributes) and never mix them with stale ones (pin attributes), or the same round will contradict itself.
+
+## Control readings prove it is not a blanket "airgap sees post-commit state"
+Two control rows with a **fixed** endpoint (a pin that does not move) read exactly the same value in-transaction and post-commit — 108.518 and 13.04 across three reads each. Only the reading whose endpoint actually moved changed. Always run such a control before concluding "the tool sees the new state".
+
+## A `move` changes `net->branches` length, but only after commit
+`pinA->net->branches` was 1 at baseline, 1 inside the transaction, and **2** after commit. The limbo effect is not limited to object creation — a move changes the connectivity structure, and that change is invisible until commit.
+
+## `axlAddSelectBox` does NOT raise on an empty box — the earlier "raise" was a misdiagnosis
+**Correction.** A window containing zero pins was believed to make `axlAddSelectBox` raise. Measured directly, with each call in its own `errset`: `axlAddSelectBox` returns normally, and `axlGetSelSet()` returns an **empty selection** (length 0) — no raise anywhere. The original "3/3 empty windows raised" reading came from the same `car(errset(...))` anti-pattern described below: an empty selection makes `car(errset(...))` nil, which the probe mislabelled as "raised".
+
+The practical rule is unchanged but for a different reason: a selection call **can** fail at any time (a separately-observed run did fail on a *non-empty* window), so every selection loop needs a per-call failure path — but **do not use "the box was empty" as the explanation**. Check `axlGetSelSet()`'s length for emptiness.
+
+## The `car(errset(...))` anti-pattern: `errset` returns `(nil)` on success-with-nil-result
+`errset(expr)` returns **nil** when the expression raises, and **`(nil)`** — a non-nil list — when it succeeds but the result is nil. So `if(car(errset(f)) then ...)` cannot distinguish *"f raised"* from *"f succeeded and returned nothing"*. Both collapse to nil.
+
+This produced two false conclusions in the same probe: 55 anchors reported as "untrapped errors" that had merely found **zero close pairs** (the scan legitimately returns nil), and 3 windows reported as "select raised" that had merely returned **empty selections**. Both counts were fabricated; the underlying measurements were correct.
+
+**Rule**: to test whether a call raised, test the `errset` result itself (`if(errset(f) then` → did not raise), and never `car()` it for that purpose. Reserve `car(errset(f))` for when you want the value and know it is non-nil. When the distinction matters, keep them separate:
+```
+r = errset(f)              ; r == nil  -> f raised
+if(r then v = car(r) else v = nil)  ; v == nil -> f succeeded, returned nothing
+```
+
+## Find filter `"CLINES"` returns objects whose `objType` is `"path"`, and `"SHAPES"` includes non-ETCH shapes
+`axlSetFindFilter(?enabled list("NOALL" "CLINES"))` plus a window select gave objType `"path"` (accepted by `axlAirGap`). Of 3 shapes selected in the window only 1 was ETCH; the other 2 make `axlAirGap` return nil — the known "pick an ETCH shape" rule, confirmed for shapes as well as for clines.
+
+## This board has different-net close pairs down to 11.49 mils
+Census over 5 fixed windows: min gap 11.49 mils, 166 pair occurrences, **158 of them on different nets**, arranged on a 31.5 mil regular grid. Enough close-pair material to generate U5 cases (tight-but-legal spacing), so the probe board does not need replacing for that purpose.
+
+## A `.scr` file is an Allegro command script, not SKILL
+Putting a SKILL expression in the `.scr` wrapper (`ACL_lpOnlyGates = list(L9)`) fails with `E- Command not found`, aborts the script, and leaves Allegro alive in its event loop — a silent hang that produces **no report at all**. Set SKILL globals from a `.il` file loaded via `skill load("...il")`, and emit the report incrementally after each gate so a hang still leaves the completed gates' data behind.
+
+# Allegro SKILL error and filter traps (loop_v0.2 census debugging, 2026-12-04)
+
+Found while chasing 55 aborted anchors in the L10 close-pair census. Each item was reproduced with a dedicated probe gate; the four "my own bug" entries are recorded because they are the exact shapes that produce an *unexplained* batch abort.
+
+## The find filter is cumulative — a "PINS" selection can return non-pins
+Probing the filter state showed `enabled = ("BONDSMART" "DYNTHEMALS" "PINS")` and `onButtons = ("PINS")`: the `enabled` list **accumulates across `axlSetFindFilter` calls** and is not reset by passing `?enabled list("NOALL" kind)`. A window selection made under that filter therefore returns bond fingers and dynamic shapes together with pins — objects that have no `->xy` and are not valid `axlAirGap` arguments. Before using a selection, check what the filter actually enables (`axlGetFindFilter()` / `axlGetFindFilter(t)`), or bypass the filter entirely with enumeration APIs such as `axlDBGetShapes(<class>)`, which ignore find-filter and visibility settings.
+
+## `errset` does not trap every Allegro API error — and the failure is silent
+`errset(axlGetSelSet())` **died with the error untrapped**: the enclosing gate aborted and no probe after that point was written, while the log stayed empty. A wrapper function containing `axlGetSelSet()` also died when called without `errset`, yet the same wrapper succeeded when the call site wrapped it in `errset`. Practical rules: (1) an API error may kill the whole gate with no message, so **write a probe before each risky call** — the last probe present in the report localises the failure; (2) do not rely on `errset` as a guarantee, always have a fallback value; (3) emit the report incrementally (per gate) so a dead gate still leaves the earlier probes behind.
+
+## Nested `errset` is NOT the culprit — verified with a minimal reproduction
+A minimal probe (`errset` around a function that itself contains an `errset` that traps a deliberate error) reported `OUTER OK`, as did the control with no inner `errset`. So nesting is safe; do not spend time on it when a whole batch aborts.
+
+## `equal()` on dbids, and property access on non-pin objects, raise errors
+Comparing two dbids with `equal()` raised, and comparing two lists that contain dbids raised as well. Both abort the enclosing construct when they are not individually protected. Use `==` for numeric comparisons and compare **stored values** (coordinates, names) instead of object identities: keep the coordinate / net name next to the object when the list is built, and compare those.
+
+## Passing the wrong argument type to a SKILL API raises an untrappable error
+`axlAirGap(<list> <dbid>)` — passing the list element instead of the dbid — killed the whole gate with no message, and `errset` did not contain it. The same call with two proper dbids worked. When a batch dies with no diagnostics, check the **argument types** first; a wrapper that accidentally forwards a list instead of an object is indistinguishable from an Allegro bug at the call site.
+
+## Balanced-parenthesis checking must be part of the SKILL edit loop
+A one-line rewrite changed the net parenthesis balance of a file by −1; Allegro still loaded the file and ran a gate, but the malformed function aborted every iteration and the symptom was a uniform "all anchors failed" — indistinguishable from a real tool fault. Keep a bracket-balance check in the validation step (a plain parenthesis counter over the file, ignoring strings and `;` comments) and run it before every probe run; treat a non-zero balance as "this run's results are invalid".
+
+## `axlGetSelSet()` raised after a successful `axlAddSelectBox` — because the find filter was polluted
+A step-probe that wrote a marker after each call located the failure precisely: `axlClearSelSet()` returned ok, `axlSetFindFilter` returned ok, **`axlAddSelectBox` returned ok** — and the very next call, `axlGetSelSet()`, raised and aborted the gate, so the marker after it was never written. The selection had been *built* successfully; retrieving it is a separate step that can fail on its own.
+
+**Root cause (found later):** the find filter's `enabled` list still contained `BONDSMART` and `DYNTHEMALS` — board-level *options* (bond-wire/dynamic-shape thermal reliefs), not object types. With those enabled, a "PINS" selection also returns bond-finger and dynamic-shape objects; retrieving/inspecting those raises. With `?onButtons` also prefixed by `NOALL`, the same window selection returns **only** `objType "pin"` and no raise occurs (verified: `selected object types seen` = `("pin")`).
+
+So: the raise was a *symptom of filter contamination*, not a general property of `axlGetSelSet`. Still worth keeping as a rule — "add succeeded" does not imply "retrieve succeeded", so wrap the retrieval separately, and when it raises, the selection contents are **unknown** (do not assume they are empty).
+
+## `errset` does catch these errors — but it aborts the whole enclosing construct
+Correcting an earlier misreading of the same incident: the gate reported `error: errset-nil`, i.e. the outer `errset` *did* return nil (its documented "error" signal) and *did* trap the raise. What is lost is everything **after** the unprotected call in that construct — the probe markers downstream never get written, which is why the failure looks like "errset does not catch Allegro errors". Nesting was separately disproved as a cause (`OUTER OK` in a minimal reproduction). Practical rule: an `errset` around a whole gate limits the damage to that gate, not to the failing step; to localise a fault, write a marker **before and after every candidate call**, so the last marker written identifies the culprit.
+
+## The find filter's `?onButtons` list needs its own "NOALL" prefix — `?enabled` alone is not enough
+The SPB24.10 reference states the restore idiom explicitly: call `axlSetFindFilter` with **"noall" as the first member of both** the `?enabled` and `?onButtons` lists, and save/restore `onButtons` as `cons("noall" axlGetFindFilter(t))`. Both lists are incremental. Passing `?enabled list("NOALL" kind)` but `?onButtons list(kind)` leaves previously-enabled buttons in place, so a window select can return object types you did not ask for — including board-level *options* like `BONDSMART` / `DYNTHEMALS`, whose objects then make downstream `axlGetSelSet()` / property access raise.
+
+Verified after the fix: a `PINS` window selection reports `selected object types seen` = `("pin")` — only pins, no bond-finger or dynamic-shape contamination, and no raise.
+
+## `foreach`'s list argument: **double parentheses** break it, with a misleading error
+`foreach(x (reverse(lst)) ...)` raises `*Error* eval: not a function - reverse(lst)`. The parentheses are the problem, not `reverse`:
+
+| form | result |
+|---|---|
+| `foreach(x lst ...)` (bare symbol) | iterates 3/3 ✓ |
+| `foreach(x (list 1 2 3) ...)` | iterates 3/3 ✓ |
+| `foreach(x (cons 0 lst) ...)` | iterates 4/4 ✓ |
+| `foreach(x (userfn lst) ...)` | iterates 3/3 ✓ |
+| `foreach(x (reverse lst) ...)` — space form | iterates 3/3 ✓ |
+| **`foreach(x (reverse(lst)) ...)` — arg in its own parens** | **raises "not a function"** |
+
+`(reverse lst)` is a call form (two elements); `(reverse(lst))` is a **one-element list whose element is itself a list**. Allegro evaluates `foreach`'s parenthesized list argument as an applicable form, and a one-element list is not applicable.
+
+**Why this is dangerous**: the error names the *inner* function (`not a function - reverse(lst)`), which points at `reverse` — but `reverse` is fine. The real fault is one stray paren, and the message sends you hunting in the wrong place. Worse, when the `foreach` sits inside a function whose result is written by `errset`, the raise is swallowed and you only see a **truncated output file**, which reads like a buffering bug.
+
+**Rule**: bind the list to a variable first (`accRev = reverse(acc)` → `foreach(x accRev ...)`), or drop the inner parens (`(reverse lst)`). All 93 `foreach` calls in this repo use a bare symbol — keep it that way. When a `foreach` "iterates zero times", suspect the argument form before suspecting the data.
+
+## An uncommitted transaction **survives** across separate SKILL evaluations (Allegro 24.10, batch)
+This contradicts the vendor doc. `axlDBTransactionStart.txt` states: *"Transactions that are left active when your Skill code terminates are canceled by Allegro. This means you cannot start a transaction and keep it active across Allegro commands as an attempt to support 'undo'."*
+
+Measured in `-nographic` batch mode, with the transaction left open at the end of one SKILL evaluation and checked in the next:
+
+| probe | result |
+|---|---|
+| control: start → move → rollback, all in **one** evaluation | geometry restored ✓ (machinery works) |
+| across evaluations: `xy` in the next evaluation | still the **moved** position (not reverted) |
+| across evaluations: `axlDBTransactionRollback(oldMark)` | returns `t` — the **old mark is still valid** |
+| across evaluations: `xy` **after** that rollback | **back to baseline** — the rollback really undid the move |
+| board file on disk after the run | md5 **unchanged** (no auto-save) |
+| same result via `errsetstring("progn(...)")` (the exact `allegro_execute` mechanism) | identical |
+
+So the transaction was **live and rollback-able** in the next evaluation — it was not silently committed either (a committed transaction would leave the move in place after a no-op rollback).
+
+**Caveats**: the vendor explicitly calls this unsupported. (Originally measured in batch only; **2026-12-05**: re-verified in the live GUI with the same two-round result — see the `dbid:removed` lesson below for the GUI-specific catch.)
+
+**Consequence for design**: do **not** build "hold a transaction open across agent calls" on this. But note the failure direction — a stray open transaction is **silently persistent**, not loudly discarded. So every write path must be self-contained in one call *and* defensively roll back on the way out; a leaked transaction would otherwise look like a working change.
+
+## Writing JSON from SKILL: `%L` is not JSON, and `%s` alone is not enough either
+`ACL_lvRaw` (`sprintf(nil "%L" v)`) yields a SKILL literal — strings come out quoted, lists come out with parens. Writing those into JSON needs two steps: use `%s` (not `%L`) to write the already-formatted string, and escape `"` `\` and control characters first (see `ACL_lpEsc` / `ACL_lvEsc`). Writing `%L` of an already-`%L`-formatted string double-escapes it; writing a list value raw yields `("D25")` in the JSON, which is not a valid string.
+
+Also: `fprintf(port fmt args...)` does format its arguments, but a raise inside the loop leaves the port **unclosed** and the output file truncated at the last flush — the file looks like a partial write, not like an error. Always close the port, and wrap per-entry writes in `errset` so one bad value cannot truncate the whole report.
+
+## In the live GUI, dbid object handles are **removed** across SKILL evaluations — `dbid:removed`, and dereferencing them silently returns nil
+Measured 2026-12-05 in a headless-Xvfb live GUI session (`live_L8_gui_20261205_101706.json`), same board and same procedure as the batch L8 runs:
+
+| probe | batch (`skill load` evals) | live GUI (timer-callback evals) |
+|---|---|---|
+| global variables (SKILL level) across evals | survive | survive |
+| transaction mark (integer) across evals | survives, rollback-able | survives, rollback-able |
+| **dbid object handle** across evals | **valid** — `sym->xy` reads the moved position directly | **`dbid:removed`** — `->xy` returns nil **silently** (no raise), `axlTransformObject` returns nil |
+
+The raw print of a dead handle is literally `dbid:removed`. Because the dereference does not raise, `car(errset(...))` and a bare read are **both unable to distinguish "handle removed" from "value is nil"** — this is the P1-6 `car(errset)` trap in its most dangerous form: a stale handle reads as "no data" rather than as an error.
+
+**Consequences**:
+1. Any protocol that stores a dbid in a global (or returns it to a caller) and dereferences it in a **later** evaluation silently breaks in the live GUI while working in batch.
+2. Cross-evaluation object references must be **re-resolved every evaluation** by refdes/path (e.g. the `ACL_lvFreshSym` pattern: select + match `s->refdes`); only the re-resolved handle may be trusted for geometry verdicts.
+3. "Survival"-style verdicts must be **geometrically verifiable**: if the fresh-resolved read fails, report INCONCLUSIVE — a nil reading must never be interpreted as "did not revert" (two false "SURVIVED" verdicts in `live_L8_gui_20261204_185343` / `..._100730` came exactly from this).
+
+## `axlUIAppMode('inAppMode)` is sticky `t` on the live GUI canvas — it is not an abort criterion
+In the live GUI the canvas sits permanently in the `generaledit` app mode, so `axlUIAppMode('inAppMode)` returns `t` even when no interactive command is mid-flight — including inside timer callbacks where writes demonstrably work (`axlDBTransactionStart` returns a valid mark, `axlTransformObject` succeeds). Treating `inAppMode=t` as "interactive command active — abort before writing" (as the 18:53 live GUI probe did) aborts the entire probe chain for nothing: Prepare fails → no baseline → every downstream reading is nil.
+
+**Rule**: in the live GUI, gate on **write-operation return values** (mark / transform results), not on `inAppMode`. Record the flag for diagnostics only. (`inAppMode=nil` in batch remains the normal state.)

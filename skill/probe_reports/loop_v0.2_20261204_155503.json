@@ -1,0 +1,51 @@
+{
+  "meta": {
+    "script": "geo_probe_loop.il",
+    "version": "loop_v0.2",
+    "time_start": "Dec  4 15:54:59 2026",
+    "design_name": "nil",
+    "units_raw": "(\"mils\" 2 100)",
+    "blocked": "",
+    "only_gates": "(\"L10d\")",
+    "raw_convention": "raw = sprintf %L of return value; ERRSET marker = eval raised error inside errset",
+    "safety": "no design save; all writes inside transactions; L3c commit variant restored by compensating move",
+    "L8_note": "transaction survival across SKILL termination is NOT covered here - requires live session, two allegro_execute calls"
+  },
+  "prelude": [
+{"label":"baseline restored","raw":"t"},
+{"label":"blocked","raw":"nil"},
+{"label":"pinB->xy","raw":"(-8468.96 -1301.82)"},
+{"label":"pinA->xy","raw":"(-8348.96 -1321.82)"},
+{"label":"pinA source","raw":"\"sym->pins\""},
+{"label":"pinFar->xy","raw":"((-8468.96 -1301.82))"},
+{"label":"pinFar source","raw":"\"fallback pinB (may move with symbol)\""},
+{"label":"sym->fixed","raw":"(nil)"},
+{"label":"sym->isFixed","raw":"(nil)"},
+{"label":"sym->?","raw":"((parentGroups children etchChildren isMirrored definition layer name objType parent pins refdes rotation mirrorType type xy readOnly embedded embeddedLayer embeddedMethod embeddedAttach bBox prop component fixedByTestPoint zone))"},
+{"label":"sym->bBox baseline","raw":"((-8440.0 -1404.82) (-8291.46 -1244.0))"},
+{"label":"sym->xy baseline","raw":"(-8378.96 -1321.82)"},
+{"label":"sym->refdes","raw":"(\"D25\")"},
+{"label":"sym->objType","raw":"\"symbol\""},
+{"label":"transform candidates tried","raw":"1"},
+{"label":"candidate transform ret length","raw":"nil"},
+{"label":"candidate transform ret","raw":"dbid:0x7cc84146b188"},
+{"label":"transformable candidate refdes","raw":"(\"D25\")"},
+{"label":"symbol candidates (first 20)","raw":"20"},
+{"label":"SYMBOLS selcount","raw":"813"},
+{"label":"hugePt (out of extents)","raw":"(2076329.0 1518177.0)"},
+{"label":"movePt (1% of design bbox)","raw":"(400.0 400.0)"},
+{"label":"design->bBox","raw":"((-19236.71 -24818.23) (20763.29 15181.77))"},
+{"label":"axlDBGetDesign()","raw":"dbid:0x48779510"},
+{"label":"axlUIAppMode('inAppMode)","raw":"nil"},
+{"label":"baseline filter/onButtons/selcount","raw":"(nil nil 0)"}
+  ],
+  "gates": [
+    {"gate": "L10d", "name": "diagnostic_which_call_raises", "error": "errset-nil", "probes": [
+{"label":"T03 expanded win","raw":"((-4236.71 -9818.23) (5763.29 181.77))"},
+{"label":"T02 center xy","raw":"(763.29 -4818.23)"},
+{"label":"T01 design bBox","raw":"((-19236.71 -24818.23) (20763.29 15181.77))"},
+{"label":"T00 design non-nil","raw":"yes"},
+{"label":"purpose","raw":"diagnostic: which raw call raises (no errset anywhere)"}
+    ]}
+  ]
+}
