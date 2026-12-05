@@ -121,6 +121,364 @@ letseq(((orig ACL_jsonObj(list("type" "user_message")
   ACL_check("rt type"    ACL_jGet(parsed "type")     "user_message")
   ACL_check("rt content" ACL_jGet(parsed "content")  "hello\nworld"))
 
+printf("\n--- ACL_geo Pure Helpers ---\n")
+ACL_check("bbox 4 numbers" ACL_geoBboxNormalize('(10 20 0 5)) '(0 5 10 20))
+ACL_check("bbox nested"    ACL_geoBboxNormalize('((10 20) (0 5))) '(0 5 10 20))
+ACL_check("bbox bad"       ACL_geoBboxNormalize('(1 2 3)) nil)
+ACL_check("bbox json"      ACL_geoBboxJson('(0 5 10 20)) '((0 5) (10 20)))
+
+letseq(((meta nil) (scan nil) (sections nil) (extras nil) (wire nil) (obj nil))
+  meta = list(list("units" "millimeters") list("unitsPrecision" 3)
+              list("retrieval" "selection") list("bbox" list(list(0 0) list(10 10)))
+              list("match" "bbox") list("complete" t)
+              list("reason" nil) list("changedDuringScan" nil))
+  scan = list(list("objects" 3) list("noBbox" 0) list("errors" 0)
+              list("cappedBy" nil) list("limit" 2) list("maxBytes" 8192))
+  sections = list(
+    list(list("type" "rowset") list("name" "hotspots") list("phase" "summarize")
+         list("columns" list("id" "x")) list("rows" list(list(0 1.0) list(1 2.0)))
+         list("matched" 2) list("known" t)
+         list("assessment" list(list("code" "clean")))),
+    list(list("type" "rowset") list("name" "objects") list("phase" "query")
+         list("columns" list("id" "kind"))
+         list("rows" list(list(0 "via") list(1 "via") list(2 "pin")))
+         list("matched" 3) list("known" t)
+         list("assessment" list(list("code" "clean")))),
+    list(list("type" "rowset") list("name" "gaps") list("phase" "gap")
+         list("columns" list("id" "o1" "o2"))
+         list("rows" list(list(0 0 1) list(1 1 2)))
+         list("matched" 2) list("known" t)
+         list("assessment" list(list("code" "clean")))))
+  extras = list(
+    list("phases" list(list(list("name" "summarize") list("complete" t)))),
+    list("evidence" list(
+      list(list("hotspot" 0) list("objects" list(0 1))
+           list("gaps" list(list(list("gid" 0) list("pair" list(0 1)))))),
+      list(list("hotspot" 1) list("objects" list(2))
+           list("gaps" list(list(list("gid" 1) list("pair" list(1 2)))))))),
+    list("summary" list("hotspots: 2 个，扫描完整" "objects: 3 个，扫描完整" "gaps: 2 个，扫描完整")))
+  wire = ACL_geoBuildEnvelope("triage" meta sections scan nil 8192 ?extras extras)
+  obj = car(ACL_jParse(wire))
+  ACL_check("envelope ok" ACL_jGet(obj "ok") t)
+  ACL_checkTrue("envelope limit flags"
+    and(nindex(wire "\"truncatedBy\":\"limit\"")
+        nindex(wire "\"rowsTruncated\":true")))
+  ACL_checkTrue("envelope evidence no dangling gid"
+    and(nindex(wire "\"gid\":0") null(nindex(wire "\"gid\":1"))))
+  ACL_checkTrue("envelope summary truncated"
+    nindex(wire "objects: 返回行数受 limit 截断，非全部"))
+  ACL_checkTrue("envelope note empty array" nindex(wire "\"note\":[]")))
+
+
+letseq(((meta nil) (scan nil) (sections nil) (wire nil) (obj nil))
+  meta = list(list("units" "millimeters") list("complete" t)
+              list("reason" nil) list("changedDuringScan" nil))
+  scan = list(list("limit" nil))
+  sections = list(list(list("type" "rowset") list("name" "objects")
+                       list("columns" list("id")) list("rows" nil)
+                       list("matched" 0) list("known" nil)))
+  wire = ACL_geoBuildEnvelope("query" meta sections scan nil 8192)
+  obj = car(ACL_jParse(wire))
+  ACL_check("envelope known false"
+    ACL_jGet(car(ACL_jGet(obj "sections")) "rowsReturned") 0)
+  ACL_checkTrue("envelope rows empty array" nindex(wire "\"rows\":[]"))
+  ACL_checkTrue("envelope known false literal" nindex(wire "\"known\":false")))
+
+letseq(((meta nil) (scan nil) (sections nil) (wire nil) (obj nil))
+  meta = list(list("complete" t))
+  scan = list(list("limit" nil))
+  sections = list(list(list("type" "rowset") list("name" "objects")
+                       list("columns" list("id")) list("rows" list(list(0)))))
+  wire = ACL_geoBuildEnvelope("query" meta sections scan nil 16)
+  obj = car(ACL_jParse(wire))
+  ACL_check("envelope terminal error" ACL_jGet(obj "error")
+    "response envelope exceeds maxBytes")
+  ACL_check("envelope terminal no sections"
+    ACL_geoGet(obj "sections" nil) nil))
+
+printf("\n--- ACL_geo Envelope Budget ---\n")
+letseq(((meta nil) (scan nil) (rows nil) (sections nil) (wire nil) (obj nil) (sec nil))
+  meta = list(list("complete" t))
+  scan = list(list("limit" nil))
+  for(i 1 200 1
+    rows = cons(list(list(i "0123456789abcdef0123456789abcdef")) rows))
+  sections = list(list(list("type" "rowset") list("name" "objects")
+                       list("columns" list("id" "v")) list("rows" rows)
+                       list("matched" 200) list("known" t)))
+  wire = ACL_geoBuildEnvelope("query" meta sections scan nil 1024)
+  obj = car(ACL_jParse(wire))
+  sec = car(ACL_jGet(obj "sections"))
+  ACL_checkTrue("budget total <= maxBytes" 1024 >= strlen(wire))
+  ACL_checkTrue("budget truncatedBy bytes" nindex(wire "\"truncatedBy\":\"bytes\""))
+  ACL_checkTrue("budget rows cut" ACL_jGet(sec "rowsReturned") < 200))
+
+letseq(((meta nil) (scan nil) (sections nil) (wire nil) (obj nil) (sec nil))
+  meta = list(list("complete" t))
+  scan = list(list("limit" nil))
+  sections = list(list(list("type" "aggregate") list("name" "board")
+                       list("columns" list("x" "y"))
+                       list("rows" list(list(1 2)))))
+  wire = ACL_geoBuildEnvelope("board" meta sections scan nil 8192)
+  obj = car(ACL_jParse(wire))
+  sec = car(ACL_jGet(obj "sections"))
+  ACL_checkTrue("aggregate no matched" null(ACL_jGet(sec "matched")))
+  ACL_checkTrue("aggregate no known" null(ACL_jGet(sec "known")))
+  ACL_check("aggregate rowsReturned" ACL_jGet(sec "rowsReturned") 1))
+
+printf("\n--- ACL_geo Board Summary (live) ---\n")
+when(axlDBGetDesign()
+  letseq(((wire ACL_geoBoardSummary())
+          (obj nil)
+          (secs nil)
+          (bsec nil)
+          (ssec nil)
+          (brow nil)
+          (srows nil)
+          (sideSum 0)
+          (bad 0)
+          (i 0)
+          (comps nil)
+          (nets nil))
+    obj = car(ACL_jParse(wire))
+    ACL_check("board ok" ACL_jGet(obj "ok") t)
+    ACL_check("board retrieval" ACL_jGet(obj "retrieval") "design")
+    ACL_checkTrue("board match null" null(ACL_jGet(obj "match")))
+    ACL_checkTrue("board units string" stringp(ACL_jGet(obj "units")))
+    ACL_checkTrue("board note rats unavailable"
+      member("rats unavailable" ACL_jGet(obj "note")))
+    secs = ACL_jGet(obj "sections")
+    bsec = ACL_geoSectionNamed(secs "board")
+    ssec = ACL_geoSectionNamed(secs "components_by_side")
+    ACL_checkTrue("board section present" bsec)
+    ACL_checkTrue("board side section present" ssec)
+    brow = car(ACL_jGet(bsec "rows"))
+    srows = ACL_jGet(ssec "rows")
+    ACL_check("board one row" length(ACL_jGet(bsec "rows")) 1)
+    ACL_checkTrue("board width matches bbox"
+      abs(ACL_geoRowVal(brow 4)
+          - (ACL_geoRowVal(brow 2) - ACL_geoRowVal(brow 0))) < 1e-6)
+    ACL_checkTrue("board height matches bbox"
+      abs(ACL_geoRowVal(brow 5)
+          - (ACL_geoRowVal(brow 3) - ACL_geoRowVal(brow 1))) < 1e-6)
+    comps = axlDBGetDesign()->components
+    nets = axlDBGetDesign()->nets
+    ACL_check("board components count"
+      ACL_geoRowVal(brow 6) length(comps))
+    ACL_check("board nets count" ACL_geoRowVal(brow 7) length(nets))
+    foreach(row srows sideSum = sideSum + ACL_geoRowVal(row 1))
+    ACL_check("board side sum" sideSum ACL_geoRowVal(brow 6))
+    foreach(c comps
+      when(and(i < 50 car(errset(c->symbol->mirrorType)))
+        i++
+        let(((side car(ACL_geoCompSide(c))))
+          unless(or(equal(side "top") equal(side "bottom")) bad++))))
+    ACL_check("board side reads symbol mirrorType" bad 0)
+    ))
+
+printf("\n--- ACL_geo Helper Contracts ---\n")
+
+; Positional signatures from geo_design.md §4: maxGap and net are the
+; first positional argument. A wrong signature would raise a SKILL
+; arity error here, not return ok:false.
+let(((r errset(ACL_geoGap("0.2mm"))))
+  ACL_checkTrue("geo gap positional signature" r)
+  when(r
+    ACL_check("geo gap missing region" ACL_jGet(car(ACL_jParse(car(r))) "ok") nil)))
+let(((r errset(ACL_geoNet(nil))))
+  ACL_checkTrue("geo net positional signature" r)
+  when(r
+    ACL_check("geo net missing argument" ACL_jGet(car(ACL_jParse(car(r))) "ok") nil)))
+let(((r ACL_geoQueryBox(nil)))
+  ACL_check("geo query missing bbox" ACL_jGet(car(ACL_jParse(r)) "ok") nil))
+let(((r ACL_geoSummarize(nil 64)))
+  ACL_check("geo summarize missing bbox" ACL_jGet(car(ACL_jParse(r)) "ok") nil))
+
+letseq(((wire ACL_geoQueryBox('(0 0 10 10)))
+        (obj car(ACL_jParse(wire)))
+        (sec nil))
+  ACL_check("geo query empty ok" ACL_jGet(obj "ok") t)
+  ACL_check("geo query empty match" ACL_jGet(obj "match") "bbox")
+  sec = ACL_geoSectionNamed(ACL_geoGet(obj "sections" nil) "objects")
+  ACL_checkTrue("geo query objects section" sec)
+  ACL_check("geo query objects known" ACL_geoGet(sec "known" nil) t))
+
+letseq(((wire ACL_geoSummarize('(0 0 10 10) 16))
+        (obj car(ACL_jParse(wire)))
+        (secs ACL_geoGet(obj "sections" nil))
+        (hs nil)
+        (bad 0))
+  ACL_check("geo summarize empty ok" ACL_jGet(obj "ok") t)
+  ACL_check("geo summarize sections" length(secs) 4)
+  hs = ACL_geoSectionNamed(secs "hotspots")
+  foreach(r ACL_geoGet(hs "rows" nil)
+    when(equal(nth(3 r) "?") bad++))
+  ACL_check("geo summarize hotspot kind" bad 0))
+
+letseq(((wire ACL_geoGap(0.2 ?bbox '(0 0 10 10)))
+        (obj car(ACL_jParse(wire)))
+        (sec nil))
+  ACL_check("geo gap empty ok" ACL_jGet(obj "ok") t)
+  ACL_check("geo gap empty match" ACL_jGet(obj "match") "bbox")
+  sec = ACL_geoSectionNamed(ACL_geoGet(obj "sections" nil) "gaps")
+  ACL_checkTrue("geo gap section" sec)
+  ACL_check("geo gap empty known" ACL_geoGet(sec "known" nil) t))
+
+letseq(((wire ACL_geoGap("0.000001mm" ?bbox '(0 0 10 10)))
+        (obj car(ACL_jParse(wire))))
+  ACL_check("geo gap rounded zero" ACL_jGet(obj "ok") nil)
+  ACL_checkTrue("geo gap rounded zero message"
+    pcreMatchp("non-positive" ACL_jGet(obj "error"))))
+
+letseq(((wire ACL_geoNet("__ACL_NO_SUCH_NET__"))
+        (obj car(ACL_jParse(wire))))
+  ACL_check("geo net missing" ACL_jGet(obj "ok") nil)
+  ACL_checkTrue("geo net missing message"
+    pcreMatchp("net not found" ACL_jGet(obj "error"))))
+
+letseq(((wire ACL_geoRats(?limit 2))
+        (obj car(ACL_jParse(wire))))
+  if(ACL_jGet(obj "ok")
+    progn(
+      ACL_check("geo rats retrieval" ACL_jGet(obj "retrieval") "rat-api")
+      ACL_checkTrue("geo rats segments section"
+        ACL_geoSectionNamed(ACL_geoGet(obj "sections" nil) "rat_segments"))
+      ACL_checkTrue("geo rats by-net section"
+        ACL_geoSectionNamed(ACL_geoGet(obj "sections" nil) "rats_by_net")))
+    ACL_check("geo rats unavailable" ACL_jGet(obj "error")
+      "rat enumeration unavailable")))
+
+; Live-board regressions. They only run when the probe data is present;
+; on a blank design the contract tests above still cover the envelope.
+when(and(axlDBGetDesign() axlDBGetDesign()->components)
+  letseq(((comps axlDBGetDesign()->components)
+          (c car(comps))
+          (symRes errset(c->symbol))
+          (sym if(symRes car(symRes) nil))
+          (bbRes if(sym errset(sym->bBox) nil))
+          (bb if(bbRes ACL_geoBboxNormalize(car(bbRes)) nil))
+          (d34 nil)
+          (wire nil)
+          (obj nil)
+          (sec nil)
+          (rows nil)
+          (bad 0))
+    when(bb
+      letseq(((sw ACL_geoSummarize(bb 16 ?topN 10))
+              (so car(ACL_jParse(sw)))
+              (hs ACL_geoSectionNamed(ACL_geoGet(so "sections" nil) "hotspots")))
+        ACL_check("geo summarize live ok" ACL_jGet(so "ok") t)
+        foreach(r ACL_geoGet(hs "rows" nil)
+          when(equal(nth(3 r) "?") bad++))
+        ACL_check("geo summarize live hotspot kind" bad 0)))
+    d34 = ACL_geoGapSymbols(list("D34"))
+    when(car(d34)
+      wire = ACL_geoGap("1mm" ?refdes list("D34") ?limit 5 ?overlap t)
+      obj = car(ACL_jParse(wire))
+      ACL_check("geo gap refdes ok" ACL_jGet(obj "ok") t)
+      ACL_checkTrue("geo gap refdes note"
+        member("refdes mode: same-net pins excluded" ACL_jGet(obj "note")))
+      sec = ACL_geoSectionNamed(ACL_geoGet(obj "sections" nil) "gaps")
+      ACL_checkTrue("geo gap refdes overlap column"
+        member("overlap" ACL_geoGet(sec "columns" nil)))
+      rows = ACL_geoGet(sec "rows" nil)
+      when(rows
+        ACL_check("geo gap row width" length(car(rows)) 11)
+        ACL_checkTrue("geo gap row coords"
+          or(null(nth(7 car(rows))) numberp(nth(7 car(rows))))))
+    )
+    when(length(comps) > 200
+      letseq(((dbg car(errset(axlDBGetDesign()->bBox)))
+              (bb2 ACL_geoBboxNormalize(dbg))
+              (tw nil)
+              (to nil))
+        when(bb2
+          tw = ACL_geoGap(0.1 ?bbox bb2 ?timeoutMs 100 ?objectCap 20000)
+          to = car(ACL_jParse(tw))
+          ACL_check("geo gap timeout ok:false" ACL_jGet(to "ok") nil)
+          ACL_check("geo gap timeout reason" ACL_jGet(to "reason") "timeout"))))
+    ))
+
+printf("\n--- ACL_geo Entry Validation ---\n")
+ACL_check("validate query ok"
+  ACL_geoValidateArgs("query" list(list("bbox" '(0 0 10 10)) list("limit" 25))) nil)
+ACL_checkTrue("validate maxBytes too small"
+  ACL_geoValidateArgs("query" list(list("bbox" '(0 0 1 1)) list("maxBytes" 512))))
+ACL_checkTrue("validate limit too large"
+  ACL_geoValidateArgs("query" list(list("bbox" '(0 0 1 1)) list("limit" 101))))
+ACL_checkTrue("validate limit zero"
+  ACL_geoValidateArgs("query" list(list("bbox" '(0 0 1 1)) list("limit" 0))))
+ACL_checkTrue("validate limit not number"
+  ACL_geoValidateArgs("query" list(list("bbox" '(0 0 1 1)) list("limit" "25"))))
+ACL_checkTrue("validate kinds enum"
+  ACL_geoValidateArgs("query" list(list("bbox" '(0 0 1 1))
+    list("kinds" list("bogus")))))
+ACL_check("validate query six kinds"
+  ACL_geoValidateArgs("query" list(list("bbox" '(0 0 1 1))
+    list("kinds" list("symbols" "pins" "vias" "clines" "shapes" "texts")))) nil)
+ACL_checkTrue("validate gap rejects symbols"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0.2) list("bbox" '(0 0 1 1))
+    list("kinds" list("symbols")))))
+ACL_checkTrue("validate gap rejects texts"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0.2) list("bbox" '(0 0 1 1))
+    list("kinds" list("texts")))))
+ACL_checkTrue("validate gap needs maxGap"
+  ACL_geoValidateArgs("gap" list(list("bbox" '(0 0 1 1)))))
+ACL_checkTrue("validate gap both bbox and refdes"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0.2) list("bbox" '(0 0 1 1))
+    list("refdes" list("U1")))))
+ACL_checkTrue("validate gap neither bbox nor refdes"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0.2))))
+ACL_check("validate gap unit string ok"
+  ACL_geoValidateArgs("gap" list(list("maxGap" "0.2mm") list("bbox" '(0 0 1 1)))) nil)
+ACL_checkTrue("validate maxGap zero"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0) list("bbox" '(0 0 1 1)))))
+ACL_checkTrue("validate maxGap negative"
+  ACL_geoValidateArgs("gap" list(list("maxGap" -1) list("bbox" '(0 0 1 1)))))
+ACL_checkTrue("validate maxGap zero string"
+  ACL_geoValidateArgs("gap" list(list("maxGap" "0mm") list("bbox" '(0 0 1 1)))))
+ACL_checkTrue("validate maxGap garbage"
+  ACL_geoValidateArgs("gap" list(list("maxGap" "abc") list("bbox" '(0 0 1 1)))))
+ACL_check("validate maxGap suggested message"
+  ACL_geoValidateArgs("gap" list(list("maxGap" "suggested") list("bbox" '(0 0 1 1))))
+  "maxGap 'suggested' requires constraint API (gate 14)")
+ACL_check("validate summarize ok"
+  ACL_geoValidateArgs("summarize" list(list("bbox" '(0 0 1 1)) list("cells" 100))) nil)
+ACL_checkTrue("validate summarize needs cells"
+  ACL_geoValidateArgs("summarize" list(list("bbox" '(0 0 1 1)))))
+ACL_checkTrue("validate cells too small"
+  ACL_geoValidateArgs("summarize" list(list("bbox" '(0 0 1 1)) list("cells" 3))))
+ACL_checkTrue("validate cells too large"
+  ACL_geoValidateArgs("summarize" list(list("bbox" '(0 0 1 1)) list("cells" 401))))
+ACL_checkTrue("validate topN zero"
+  ACL_geoValidateArgs("summarize" list(list("bbox" '(0 0 1 1)) list("cells" 100)
+    list("topN" 0))))
+ACL_checkTrue("validate topN too large"
+  ACL_geoValidateArgs("summarize" list(list("bbox" '(0 0 1 1)) list("cells" 100)
+    list("topN" 51))))
+ACL_checkTrue("validate unknown param"
+  ACL_geoValidateArgs("query" list(list("bbox" '(0 0 1 1)) list("pairCap" 10))))
+ACL_checkTrue("validate overlap string"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0.2) list("bbox" '(0 0 1 1))
+    list("overlap" "yes"))))
+ACL_check("validate overlap t ok"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0.2) list("bbox" '(0 0 1 1))
+    list("overlap" t))) nil)
+ACL_checkTrue("validate sameNet non-bool"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0.2) list("bbox" '(0 0 1 1))
+    list("sameNet" 1))))
+ACL_checkTrue("validate layers element type"
+  ACL_geoValidateArgs("gap" list(list("maxGap" 0.2) list("bbox" '(0 0 1 1))
+    list("layers" list("top" nil)))))
+ACL_checkTrue("validate net missing"
+  ACL_geoValidateArgs("net" nil))
+ACL_check("validate net ok"
+  ACL_geoValidateArgs("net" list(list("net" "N1"))) nil)
+ACL_checkTrue("validate bbox shape"
+  ACL_geoValidateArgs("query" list(list("bbox" '(1 2 3)))))
+ACL_check("validate board ok" ACL_geoValidateArgs("board" nil) nil)
+ACL_check("validate rats ok" ACL_geoValidateArgs("rats" nil) nil)
+ACL_checkTrue("validate unknown op" ACL_geoValidateArgs("bogus" nil))
+
 printf("\n--- SKILL Execution ---\n")
 let(((savedForm ACL_form))
   ACL_form = nil

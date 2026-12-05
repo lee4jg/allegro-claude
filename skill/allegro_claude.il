@@ -197,6 +197,11 @@ procedure(ACL_jsonIsAlist(v)
 ; cheap and immune to value collisions.
 defvar(ACL_jsonEmptyArray (gensym 'jsonEmptyArray))
 
+; Rows are always JSON arrays, even when a row happens to be a
+; two-element list whose first element is a string (which would
+; otherwise be misread as an object alist by ACL_jsonIsAlist).
+defvar(ACL_jsonArray (gensym 'jsonArray))
+
 procedure(ACL_jsonVal(v)
   cond(
     (v == ACL_jsonEmptyArray "[]")
@@ -205,6 +210,8 @@ procedure(ACL_jsonVal(v)
     (v == t      "true")
     (v == 'false "false")
     (null(v)     "null")
+    (and(listp(v) car(v) (car(v) == ACL_jsonArray))
+      strcat("[" buildString(mapcar('ACL_jsonVal cdr(v)) ",") "]"))
     (ACL_jsonIsAlist(v)
       strcat("{" buildString(
         mapcar(lambda((pair)
@@ -219,6 +226,2389 @@ procedure(ACL_jsonObj(@rest pairs)
       strcat(ACL_jsonEscStr(car(p)) ":" ACL_jsonVal(cadr(p))))
       pairs) ",") "}"))
 
+; ============================================================
+; 2b. ACL_geo Pure Helpers
+; ============================================================
+
+; Envelope builder inputs use ordered string-key alists. These helpers
+; return fresh lists so the public builder never mutates caller data.
+procedure(ACL_geoCopyTree(v)
+  if(listp(v)
+    mapcar(lambda((x) ACL_geoCopyTree(x)) v)
+    v))
+
+procedure(ACL_geoGet(obj key default)
+  let(((pair assoc(key obj)))
+    if(pair cadr(pair) default)))
+
+procedure(ACL_geoHas(obj key)
+  if(assoc(key obj) t nil))
+
+procedure(ACL_geoPut(obj key value)
+  let(((out nil) (found nil))
+    foreach(pair obj
+      if(equal(car(pair) key) then
+        out = cons(list(key value) out)
+        found = t
+      else
+        out = cons(pair out)))
+    unless(found out = cons(list(key value) out))
+    reverse(out)))
+
+procedure(ACL_geoJBool(v)
+  if(or(null(v) equal(v 'false)) 'false t))
+
+procedure(ACL_geoTake(items n)
+  let(((out nil) (rest items) (i 0))
+    while(and(rest (i < n))
+      out = cons(car(rest) out)
+      rest = cdr(rest)
+      i = i + 1)
+    reverse(out)))
+
+procedure(ACL_geoDropLast(items)
+  let(((out nil) (rest items))
+    while(and(rest cdr(rest))
+      out = cons(car(rest) out)
+      rest = cdr(rest))
+    reverse(out)))
+
+procedure(ACL_geoRowVal(row idx)
+  nth(idx row))
+
+procedure(ACL_geoSectionNamed(sections name)
+  let(((hit nil))
+    foreach(sec sections
+      when(and(null(hit) equal(ACL_geoGet(sec "name" "") name))
+        hit = sec))
+    hit))
+
+procedure(ACL_geoIsRowset(sec)
+  equal(ACL_geoGet(sec "type" "") "rowset"))
+
+procedure(ACL_geoRows(sec)
+  ACL_geoGet(sec "rows" nil))
+
+procedure(ACL_geoMarkTrunc(sec cause)
+  let(((by ACL_geoGet(sec "truncatedBy" nil)))
+    sec = ACL_geoPut(sec "rowsTruncated" t)
+    cond(
+      (equal(by "limit") sec)
+      (equal(cause "limit") ACL_geoPut(sec "truncatedBy" "limit"))
+      (by sec)
+      (t ACL_geoPut(sec "truncatedBy" cause)))))
+
+procedure(ACL_geoSetRows(sec rows cause)
+  let(((old ACL_geoRows(sec)))
+    sec = ACL_geoPut(sec "rows" rows)
+    sec = ACL_geoPut(sec "rowsReturned" length(rows))
+    when(and(cause length(rows) < length(old))
+      sec = ACL_geoMarkTrunc(sec cause))
+    sec))
+
+procedure(ACL_geoApplyLimit(sec limit)
+  when(and(limit ACL_geoIsRowset(sec) numberp(limit) limit >= 0)
+    let(((rows ACL_geoRows(sec)))
+      when(length(rows) > limit
+        sec = ACL_geoSetRows(sec ACL_geoTake(rows limit) "limit"))))
+  sec)
+
+procedure(ACL_geoApplyBudget(sec budget)
+  let(((rows ACL_geoRows(sec)))
+    when(length(rows) > budget
+      sec = ACL_geoSetRows(sec ACL_geoTake(rows budget) "bytes")))
+  sec)
+
+procedure(ACL_geoSectionJson(sec)
+  letseq(((type ACL_geoGet(sec "type" ""))
+          (name ACL_geoGet(sec "name" ""))
+          (phase ACL_geoGet(sec "phase" nil))
+          (columns ACL_geoGet(sec "columns" nil))
+          (rows ACL_geoRows(sec))
+          (out list(list("type" type) list("name" name))))
+    when(phase out = append(out list(list("phase" phase))))
+    out = append(out list(list("columns" if(columns columns ACL_jsonEmptyArray))))
+    out = append(out list(list("rows"
+      if(rows cons(ACL_jsonArray rows) ACL_jsonEmptyArray))))
+    when(ACL_geoIsRowset(sec)
+      out = append(out list(list("matched" ACL_geoGet(sec "matched" 0))))
+      out = append(out list(list("known" ACL_geoJBool(ACL_geoGet(sec "known" nil)))))
+      let(((assessment ACL_geoGet(sec "assessment" nil)))
+        when(assessment
+          out = append(out list(list("assessment" assessment))))))
+    out = append(out list(
+      list("rowsReturned" ACL_geoGet(sec "rowsReturned" length(rows)))
+      list("rowsTruncated" ACL_geoJBool(ACL_geoGet(sec "rowsTruncated" nil)))
+      list("truncatedBy" ACL_geoGet(sec "truncatedBy" nil))))
+    out))
+
+procedure(ACL_geoEnvelopeAlist(meta sections scan extras note)
+  let(((out list(list("ok" t))))
+    foreach(k '("units" "unitsPrecision" "retrieval" "bbox" "match"
+                "complete" "reason" "maxGapResolved" "maxGapSource"
+                "changedDuringScan")
+      let(((pair assoc(k meta)))
+        when(pair
+          let(((v cadr(pair)))
+            when(or(equal(k "complete") equal(k "changedDuringScan"))
+              v = ACL_geoJBool(v))
+            out = append(out list(list(k v)))))))
+    out = append(out list(list("scan" scan)))
+    out = append(out list(list("sections"
+      mapcar(lambda((sec) ACL_geoSectionJson(sec)) sections))))
+    foreach(pair extras
+      letseq(((k car(pair))
+              (v cadr(pair)))
+        when(and(or(equal(k "evidence") equal(k "summary")) null(v))
+          v = ACL_jsonEmptyArray)
+        out = append(out list(list(k v)))))
+    out = append(out list(list("note" if(null(note) ACL_jsonEmptyArray note))))
+    out))
+
+procedure(ACL_geoIdsOf(sections name)
+  let(((sec ACL_geoSectionNamed(sections name))
+        (ids nil))
+    when(sec
+      foreach(row ACL_geoRows(sec)
+        ids = cons(car(row) ids)))
+    reverse(ids)))
+
+procedure(ACL_geoFilterRows(sec allowed cause)
+  let(((rows ACL_geoRows(sec))
+        (out nil))
+    foreach(row rows
+      when(member(car(row) allowed)
+        out = cons(row out)))
+    out = reverse(out)
+    if(length(out) < length(rows)
+      ACL_geoSetRows(sec out cause)
+      sec)))
+
+procedure(ACL_geoEvidenceRefs(evidence)
+  let(((objs nil)
+        (gids nil))
+    foreach(rec evidence
+      foreach(id ACL_geoGet(rec "objects" nil)
+        unless(member(id objs) objs = cons(id objs)))
+      foreach(g ACL_geoGet(rec "gaps" nil)
+        let(((gid ACL_geoGet(g "gid" nil)))
+          unless(member(gid gids) gids = cons(gid gids)))))
+    list(objs gids)))
+
+procedure(ACL_geoEvidenceClose(sections evidence cause)
+  if(null(evidence)
+    list(sections evidence nil)
+    letseq(((hotIds ACL_geoIdsOf(sections "hotspots"))
+            (objIds ACL_geoIdsOf(sections "objects"))
+            (gapIds ACL_geoIdsOf(sections "gaps"))
+            (kept nil)
+            (changed nil)
+            (refs nil)
+            (refObjs nil)
+            (refGids nil)
+            (out nil))
+      foreach(rec evidence
+        letseq(((hid ACL_geoGet(rec "hotspot" nil))
+                (recObjs ACL_geoGet(rec "objects" nil))
+                (recGaps ACL_geoGet(rec "gaps" nil)))
+          if(member(hid hotIds)
+            progn(
+              letseq(((objs nil)
+                      (gaps nil))
+                foreach(id recObjs
+                  if(member(id objIds)
+                    objs = cons(id objs)
+                    changed = t))
+                objs = reverse(objs)
+                foreach(g recGaps
+                  letseq(((gid ACL_geoGet(g "gid" nil))
+                          (pair ACL_geoGet(g "pair" nil)))
+                    if(and(member(gid gapIds)
+                           member(car(pair) objs)
+                           member(cadr(pair) objs))
+                      gaps = cons(g gaps)
+                      changed = t)))
+                gaps = reverse(gaps)
+                kept = cons(ACL_geoPut(ACL_geoPut(rec "objects" objs)
+                                       "gaps" gaps) kept)
+            )
+            )
+            changed = t
+          )
+        )
+      )
+      kept = reverse(kept)
+      refs = ACL_geoEvidenceRefs(kept)
+      refObjs = car(refs)
+      refGids = cadr(refs)
+      foreach(sec sections
+        out = cons(
+          cond(
+            (equal(ACL_geoGet(sec "name" "") "objects")
+              ACL_geoFilterRows(sec refObjs cause))
+            (equal(ACL_geoGet(sec "name" "") "gaps")
+              ACL_geoFilterRows(sec refGids cause))
+            (t sec))
+          out))
+      list(reverse(out) kept changed)
+    )
+  )
+  )
+
+procedure(ACL_geoFinalExtras(extras sections baseSummary hasSummary)
+  when(hasSummary
+    let(((lines baseSummary))
+      when(equal(lines ACL_jsonEmptyArray) lines = nil)
+      foreach(sec sections
+        when(and(ACL_geoIsRowset(sec) ACL_geoGet(sec "rowsTruncated" nil))
+          lines = append(lines list(sprintf(nil "%s: 返回行数受 %s 截断，非全部"
+            ACL_geoGet(sec "name" "")
+            or(ACL_geoGet(sec "truncatedBy" nil) "bytes")))))
+      extras = ACL_geoPut(extras "summary"
+        if(lines lines ACL_jsonEmptyArray))))
+  extras))
+
+procedure(ACL_geoTruncNotes(note sections)
+  let(((out note)
+        (msg nil))
+    foreach(sec sections
+      when(and(ACL_geoGet(sec "rowsTruncated" nil)
+               equal(ACL_geoGet(sec "truncatedBy" nil) "bytes")
+               ACL_geoGet(sec "truncateNote" nil))
+        msg = ACL_geoGet(sec "truncateNote" nil)
+        unless(member(msg out)
+          out = append(out list(msg)))))
+    out))
+
+procedure(ACL_geoRollbackOne(sections)
+  let(((rev reverse(sections))
+        (out nil)
+        (removed nil))
+    foreach(sec rev
+      if(and(null(removed) ACL_geoRows(sec))
+        progn(
+          sec = ACL_geoSetRows(sec ACL_geoDropLast(ACL_geoRows(sec)) "bytes")
+          out = cons(sec out)
+          removed = t)
+        out = cons(sec out)))
+    list(reverse(out) removed)))
+
+procedure(ACL_geoBboxNormalize(bbox)
+  let(((x1 nil) (y1 nil) (x2 nil) (y2 nil)
+        (b0 nil) (b1 nil))
+    if(and(listp(bbox) length(bbox) == 4
+           numberp(ACL_geoRowVal(bbox 0)) numberp(ACL_geoRowVal(bbox 1))
+           numberp(ACL_geoRowVal(bbox 2)) numberp(ACL_geoRowVal(bbox 3)))
+      progn(
+        x1 = ACL_geoRowVal(bbox 0)
+        y1 = ACL_geoRowVal(bbox 1)
+        x2 = ACL_geoRowVal(bbox 2)
+        y2 = ACL_geoRowVal(bbox 3)
+        list(min(x1 x2) min(y1 y2) max(x1 x2) max(y1 y2)))
+      if(and(listp(bbox) length(bbox) == 2
+             listp(ACL_geoRowVal(bbox 0)) listp(ACL_geoRowVal(bbox 1)))
+        progn(
+          b0 = ACL_geoRowVal(bbox 0)
+          b1 = ACL_geoRowVal(bbox 1)
+          if(and(length(b0) == 2 length(b1) == 2
+                 numberp(ACL_geoRowVal(b0 0)) numberp(ACL_geoRowVal(b0 1))
+                 numberp(ACL_geoRowVal(b1 0)) numberp(ACL_geoRowVal(b1 1)))
+            list(min(ACL_geoRowVal(b0 0) ACL_geoRowVal(b1 0))
+                 min(ACL_geoRowVal(b0 1) ACL_geoRowVal(b1 1))
+                 max(ACL_geoRowVal(b0 0) ACL_geoRowVal(b1 0))
+                 max(ACL_geoRowVal(b0 1) ACL_geoRowVal(b1 1)))
+            nil))
+        nil))))
+
+procedure(ACL_geoBboxJson(norm)
+  when(norm
+    list(list(ACL_geoRowVal(norm 0) ACL_geoRowVal(norm 1))
+         list(ACL_geoRowVal(norm 2) ACL_geoRowVal(norm 3)))))
+
+; ============================================================
+; 2c. ACL_geo Entry Validation (pure, helper entries call it)
+; ============================================================
+; ACL_geoValidateArgs(op input) -> nil | error string.
+; `input` is an alist of (key value) pairs for the arguments that
+; were actually passed; absent optional keys are simply missing, or
+; present with a nil value (treated as absent). Unknown keys, bad
+; shapes, or out-of-range values are rejected before any query code
+; runs; a non-nil result becomes the helper's ok:false envelope.
+; maxGap unit spelling is only shape-checked here; the authoritative
+; parse (axlMKSStr2UU) happens at query time (gate 3).
+
+defvar(ACL_geoQueryKinds '("symbols" "pins" "vias" "clines" "shapes" "texts"))
+defvar(ACL_geoGapKinds '("pins" "vias" "clines" "shapes"))
+defvar(ACL_geoUnitSuffixRe pcreCompile("[a-zA-Z]+$"))
+
+procedure(ACL_geoAllowedParams(op)
+  cond(
+    (equal(op "board") '("maxBytes" "objectCap" "timeoutMs"))
+    (equal(op "rats") '("limit" "maxBytes" "objectCap" "timeoutMs"))
+    (equal(op "query") '("bbox" "kinds" "layers" "nets" "limit" "maxBytes"
+                         "objectCap" "timeoutMs"))
+    (equal(op "summarize") '("bbox" "cells" "topN" "kinds" "layers"
+                              "maxBytes" "objectCap" "timeoutMs"))
+    (equal(op "gap") '("maxGap" "bbox" "refdes" "kinds" "layers" "nets"
+                       "sameNet" "overlap" "limit" "maxBytes" "objectCap"
+                       "pairCap" "timeoutMs"))
+    (equal(op "net") '("net" "includeRats" "limit" "maxBytes" "objectCap"
+                       "timeoutMs"))
+    (t nil)))
+
+procedure(ACL_geoAllowedKinds(op)
+  cond(
+    (or(equal(op "query") equal(op "summarize")) ACL_geoQueryKinds)
+    (equal(op "gap") ACL_geoGapKinds)
+    (t nil)))
+
+procedure(ACL_geoAllStrings(items)
+  let(((ok t))
+    foreach(it items
+      unless(and(stringp(it) strlen(it) > 0) ok = nil))
+    ok))
+
+procedure(ACL_geoAllIn(items allowed)
+  let(((ok t))
+    foreach(it items
+      unless(member(it allowed) ok = nil))
+    ok))
+
+procedure(ACL_geoValidateInt(name v lo hi)
+  if(null(v)
+    nil
+    if(not(and(numberp(v) v == fix(v) v >= lo))
+      sprintf(nil "%s must be an integer >= %d" name lo)
+      if(hi && (v > hi)
+        sprintf(nil "%s must be <= %d" name hi)
+        nil))))
+
+procedure(ACL_geoValidateMaxGap(v)
+  cond(
+    (equal(v "suggested") "maxGap 'suggested' requires constraint API (gate 14)")
+    (numberp(v)
+      when(v <= 0 "maxGap must be positive"))
+    (stringp(v)
+      let(((numPart pcreReplace(ACL_geoUnitSuffixRe v "" 0)))
+        cond(
+          (or(null(numPart) numPart == "")
+            strcat("maxGap must be a positive length, got '" v "'"))
+          (t
+            let(((parsed ACL_jParseNum(numPart 1)))
+              when(not(and(parsed car(parsed) > 0))
+                strcat("maxGap must be positive, got '" v "'")))))))
+    (t "maxGap must be a number or length string")))
+
+procedure(ACL_geoValidateArgs(op input)
+  prog((err allowed)
+    err = nil
+    allowed = ACL_geoAllowedParams(op)
+    when(null(allowed)
+      return(strcat("unknown op: " op)))
+    foreach(pair input
+      let(((k car(pair)) (v cadr(pair)))
+        when(null(err)
+          cond(
+            (not(member(k allowed))
+              err = strcat("unknown parameter for " op ": " k))
+            (equal(k "limit") err = ACL_geoValidateInt("limit" v 1 100))
+            (equal(k "maxBytes") err = ACL_geoValidateInt("maxBytes" v 1024 16384))
+            (equal(k "objectCap") err = ACL_geoValidateInt("objectCap" v 1 nil))
+            (equal(k "pairCap") err = ACL_geoValidateInt("pairCap" v 1 nil))
+            (equal(k "timeoutMs") err = ACL_geoValidateInt("timeoutMs" v 100 nil))
+            (equal(k "cells") err = ACL_geoValidateInt("cells" v 4 400))
+            (equal(k "topN") err = ACL_geoValidateInt("topN" v 1 50))
+            (equal(k "kinds")
+              cond(
+                (null(v) nil)
+                (not(ACL_geoAllStrings(v))
+                  err = "kinds must be a list of strings")
+                (not(ACL_geoAllIn(v ACL_geoAllowedKinds(op)))
+                  err = strcat("kinds contains values not supported by " op))))
+            (or(equal(k "layers") equal(k "nets") equal(k "refdes"))
+              when(v
+                unless(ACL_geoAllStrings(v)
+                  err = strcat(k " must be a list of non-empty strings"))))
+            (equal(k "bbox")
+              when(v
+                unless(ACL_geoBboxNormalize(v)
+                  err = "bbox must be ((x1 y1) (x2 y2)) or (x1 y1 x2 y2)")))
+            (equal(k "net")
+              unless(and(stringp(v) strlen(v) > 0)
+                err = "net must be a non-empty string"))
+            (or(equal(k "sameNet") equal(k "includeRats"))
+              unless(or(v == t null(v) v == 'false)
+                err = strcat(k " must be a boolean")))
+            (equal(k "overlap")
+              unless(or(null(v) v == t)
+                err = "overlap must be t or absent"))
+            (equal(k "maxGap") err = ACL_geoValidateMaxGap(v))
+            (t nil)))))
+    when(null(err)
+      cond(
+        (equal(op "query")
+          when(null(ACL_geoGet(input "bbox" nil))
+            err = "query requires bbox"))
+        (equal(op "summarize")
+          when(null(ACL_geoGet(input "bbox" nil))
+            err = "summarize requires bbox")
+          when(null(ACL_geoGet(input "cells" nil))
+            err = "summarize requires cells"))
+        (equal(op "gap")
+          when(null(ACL_geoGet(input "maxGap" nil))
+            err = "gap requires maxGap")
+          let(((haveBbox if(ACL_geoGet(input "bbox" nil) t nil))
+                (haveRefdes if(ACL_geoGet(input "refdes" nil) t nil)))
+            when(equal(haveBbox haveRefdes)
+              err = "gap requires exactly one of bbox or refdes")))
+        (equal(op "net")
+          when(null(ACL_geoGet(input "net" nil))
+            err = "net requires the net parameter"))))
+    return(err)))
+
+procedure(ACL_geoBuildEnvelope(op meta sectionSpecs scan note maxBytes
+                               @key (extras nil))
+  ; Pure serialization seam. `op` is accepted for call-site symmetry
+  ; and diagnostics; it is not serialized.
+  letseq(((baseExtras ACL_geoCopyTree(extras))
+          (baseSummaryPair assoc("summary" baseExtras))
+          (baseSummary if(baseSummaryPair cadr(baseSummaryPair) nil))
+          (hasSummary if(baseSummaryPair t nil))
+          (hasEvidence ACL_geoHas(extras "evidence"))
+          (sections nil)
+          (ev nil)
+          (closed nil)
+          (limit ACL_geoGet(scan "limit" nil))
+          (sectionCount nil)
+          (skeleton nil)
+          (envBytes 0)
+          (budget 0)
+          (done nil)
+          (result nil))
+    sections = mapcar(lambda((sec) ACL_geoApplyLimit(sec limit)) sectionSpecs)
+    ev = ACL_geoGet(baseExtras "evidence" nil)
+    closed = ACL_geoEvidenceClose(sections ev "limit")
+    sections = car(closed)
+    ev = cadr(closed)
+    when(hasEvidence baseExtras = ACL_geoPut(baseExtras "evidence" ev))
+    sectionCount = max(1 length(sections))
+    skeleton = ACL_geoEnvelopeAlist(meta
+      mapcar(lambda((sec) ACL_geoPut(sec "rows" nil)) sections)
+      scan baseExtras note)
+    envBytes = strlen(ACL_jsonVal(skeleton))
+    budget = max(0 fix((maxBytes - envBytes) / float(sectionCount)))
+    sections = mapcar(lambda((sec) ACL_geoApplyBudget(sec budget)) sections)
+    closed = ACL_geoEvidenceClose(sections ev "bytes")
+    sections = car(closed)
+    ev = cadr(closed)
+    when(hasEvidence baseExtras = ACL_geoPut(baseExtras "evidence" ev))
+    while(null(done)
+      letseq(((finalExtras ACL_geoFinalExtras(baseExtras sections
+                                              baseSummary hasSummary))
+              (finalNote ACL_geoTruncNotes(note sections))
+              (env ACL_geoEnvelopeAlist(meta sections scan finalExtras finalNote))
+              (wire ACL_jsonVal(env)))
+        if(strlen(wire) <= maxBytes
+          progn(done = t
+            result = wire)
+          let(((rolled ACL_geoRollbackOne(sections)))
+            if(cadr(rolled)
+              progn(
+                sections = car(rolled)
+                closed = ACL_geoEvidenceClose(sections ev "bytes")
+                sections = car(closed)
+                ev = cadr(closed)
+                when(hasEvidence baseExtras = ACL_geoPut(baseExtras "evidence" ev)))
+              progn(done = t
+                result = ACL_jsonObj(
+                  list("ok" 'false)
+                  list("error" "response envelope exceeds maxBytes")))
+            )
+          )
+        )
+      ))
+    result
+    )
+  )
+
+; ------------------------------------------------------------
+; 2d. Board summary (phase 1)
+; ------------------------------------------------------------
+; Gate 16/18: design->components / design->bBox are read directly;
+; no selection state is touched. Rats availability is probed via a
+; net's property list (->?) plus the ratsnest API (gate 17: nil on the probe
+; board). Unavailable means the rats_summary section is omitted, not
+; an empty row.
+
+procedure(ACL_geoDesignUnits()
+  let(((u errset(axlDBGetDesignUnits())))
+    if(u
+      list(car(car(u)) cadr(car(u)))
+      list(nil nil))))
+
+procedure(ACL_geoCompSide(c)
+  ; Side classification for board summary. The placed side lives on
+  ; the symbol, not the component: c->mirrorType is nil on the probe
+  ; board while c->symbol->mirrorType is "NO" (top). Fall back to the
+  ; symbol's layer name for symbols that do not expose mirrorType.
+  ; Returns (side err): side is "top"/"bottom"/"other"; err is t
+  ; when a structural attribute read failed (counted in scan.errors).
+  letseq(((symRes errset(c->symbol))
+          (sym if(symRes car(symRes) nil))
+          (m nil)
+          (l nil)
+          (mt nil)
+          (ly nil)
+          (side "other")
+          (err nil))
+    cond(
+      (null(symRes) progn(err = t side = "other"))
+      (null(sym) side = "other")
+      (t
+        m = errset(sym->mirrorType)
+        l = errset(sym->layer)
+        when(m mt = car(m))
+        when(l ly = car(l))
+        cond(
+          (equal(mt "NO") side = "top")
+          (mt side = "bottom")
+          (equal(ly "TOP") side = "top")
+          (equal(ly "BOTTOM") side = "bottom")
+          (t side = "other"))
+        when(and(null(m) null(l)) err = t)))
+    list(side err)))
+
+procedure(ACL_geoBoardRats(netList timeoutSec t0)
+  letseq(((avail nil)
+          (ratsNets 0)
+          (ratsSegs 0)
+          (stopped nil)
+          (seenN 0)
+          (n0 nil)
+          (props nil))
+    when(netList
+      n0 = car(netList)
+      props = errset(n0->?)
+      when(and(props member('ratsnest car(props)))
+        avail = t))
+    when(and(avail netList)
+      foreach(nt netList
+        unless(stopped
+          seenN++
+          letseq(((rr errset(nt->ratsnest))
+                  (rats if(rr car(rr) nil))
+                  (netSegs 0))
+            when(rats
+              foreach(rt rats
+                let(((pr errset(rt->pins)))
+                  when(and(pr car(pr) (length(car(pr)) >= 2))
+                    netSegs++))))
+            when(netSegs > 0
+              ratsNets++
+              ratsSegs = ratsSegs + netSegs))
+          when(and(equal(0 (mod seenN 64))
+                   (geqp (stringToTime(getCurrentTime()) - t0) timeoutSec))
+            stopped = t))))
+    list(avail ratsNets ratsSegs stopped)))
+
+procedure(ACL_geoBoardSummary(@key (maxBytes 8192) (objectCap 20000)
+                                  (timeoutMs 2000))
+  letseq(((input list(list("maxBytes" maxBytes)
+                        list("objectCap" objectCap)
+                        list("timeoutMs" timeoutMs)))
+          (verr nil)
+          (t0 nil)
+          (design nil)
+          (bb nil)
+          (comps nil)
+          (netList nil)
+          (nets 0)
+          (top 0)
+          (bottom 0)
+          (other 0)
+          (errors 0)
+          (seen 0)
+          (timeoutSec nil)
+          (partial nil)
+          (reason nil)
+          (cappedBy nil)
+          (ratsAvailable nil)
+          (ratsNets 0)
+          (ratsSegs 0)
+          (note nil)
+          (unitsPair nil)
+          (sections nil)
+          (scan nil)
+          (meta nil)
+          (elapsed 0)
+          (stopped nil)
+          (w 0)
+          (h 0))
+    verr = ACL_geoValidateArgs("board" input)
+    if(verr
+      ACL_jsonObj(list("ok" 'false) list("error" verr))
+      progn(
+        t0 = stringToTime(getCurrentTime())
+        timeoutSec = max(1 fix((timeoutMs + 999) / 1000))
+        design = errset(axlDBGetDesign())
+        design = if(design car(design) nil)
+        when(design
+          progn(
+            let(((bbRaw errset(design->bBox)))
+              when(bbRaw bb = ACL_geoBboxNormalize(car(bbRaw))))))
+        if(null(bb)
+          ACL_jsonObj(list("ok" 'false)
+                      list("error" "no valid board bbox"))
+          progn(
+            comps = errset(design->components)
+            comps = if(comps car(comps) nil)
+            when(comps
+              progn(
+                unless(length(comps) <= objectCap
+                  partial = t
+                  reason = "objectCap"
+                  cappedBy = "objects"
+                  comps = ACL_geoTake(comps objectCap))
+                foreach(c comps
+                  unless(stopped
+                    seen++
+                    letseq(((sr ACL_geoCompSide(c))
+                            (side car(sr))
+                            (serr cadr(sr)))
+                      cond(
+                        (equal(side "top") top++)
+                        (equal(side "bottom") bottom++)
+                        (t other++))
+                      when(serr errors++))
+                    when(and(equal(0 (mod seen 64))
+                             (geqp (stringToTime(getCurrentTime()) - t0) timeoutSec))
+                      progn(
+                        stopped = t
+                        partial = t
+                        reason = "timeout"
+                        cappedBy = nil))))))
+            let(((n errset(design->nets)))
+              when(n netList = if(car(n) car(n) nil))
+              when(netList nets = length(netList)))
+            unless(stopped
+              letseq(((br ACL_geoBoardRats(netList timeoutSec t0)))
+                ratsAvailable = car(br)
+                ratsNets = cadr(br)
+                ratsSegs = caddr(br)
+                when(nth(3 br)
+                  stopped = t
+                  partial = t
+                  reason = "timeout"
+                  cappedBy = nil)))
+            when(and(null(stopped) null(ratsAvailable))
+              note = append(note list("rats unavailable")))
+            when(or(partial (errors > 0))
+              note = append(note list("board counts are partial")))
+            elapsed = max(0 (stringToTime(getCurrentTime()) - t0)) * 1000
+            w = ACL_geoRowVal(bb 2) - ACL_geoRowVal(bb 0)
+            h = ACL_geoRowVal(bb 3) - ACL_geoRowVal(bb 1)
+            sections = list(
+              list(list("type" "aggregate") list("name" "board")
+                   list("columns" list("x1" "y1" "x2" "y2"
+                                       "width" "height" "components" "nets"))
+                   list("rows" list(list(
+                     ACL_geoRowVal(bb 0) ACL_geoRowVal(bb 1)
+                     ACL_geoRowVal(bb 2) ACL_geoRowVal(bb 3)
+                     w h top + bottom + other nets)))),
+              list(list("type" "aggregate") list("name" "components_by_side")
+                   list("columns" list("side" "count"))
+                   list("rows" list(list("top" top)
+                                    list("bottom" bottom)
+                                    list("other" other)))))
+            when(ratsAvailable
+              sections = append(sections
+                list(list(list("type" "aggregate") list("name" "rats_summary")
+                          list("columns" list("nets" "segments"))
+                          list("rows" list(list(ratsNets ratsSegs)))))))
+            unitsPair = ACL_geoDesignUnits()
+            scan = list(
+              list("objects" seen + nets + ratsSegs)
+              list("noBbox" 0)
+              list("errors" errors)
+              list("elapsedMs" elapsed)
+              list("cappedBy" cappedBy)
+              list("clock" "s")
+              list("objectCap" objectCap)
+              list("pairCap" nil)
+              list("timeoutMs" timeoutMs)
+              list("limit" nil)
+              list("maxBytes" maxBytes))
+            meta = list(
+              list("units" car(unitsPair))
+              list("unitsPrecision" cadr(unitsPair))
+              list("retrieval" "design")
+              list("bbox" ACL_geoBboxJson(bb))
+              list("match" nil)
+              list("complete" if(partial nil t))
+              list("reason" reason)
+              list("changedDuringScan" nil))
+            ACL_geoBuildEnvelope("board" meta sections scan note maxBytes)))))))
+
+
+; ------------------------------------------------------------
+; 2e. Shared spatial helpers
+; ------------------------------------------------------------
+; Selection recall is the only retrieval path for pins/vias/clines/
+; shapes/symbols. Text has no working find filter in this release
+; (gate 9), so it comes from design->text and is bbox-filtered here.
+
+procedure(ACL_geoKindFilter(kind)
+  cond(
+    (equal(kind "symbols") "SYMBOLS")
+    (equal(kind "pins")    "PINS")
+    (equal(kind "vias")    "VIAS")
+    (equal(kind "clines")  "CLINES")
+    (equal(kind "shapes")  "SHAPES")
+    (t nil)))
+
+procedure(ACL_geoKindSingular(kind)
+  cond(
+    (equal(kind "symbols") "symbol")
+    (equal(kind "pins")    "pin")
+    (equal(kind "vias")    "via")
+    (equal(kind "clines")  "cline")
+    (equal(kind "shapes")  "shape")
+    (equal(kind "texts")   "text")
+    (t kind)))
+
+procedure(ACL_geoObjKind(obj)
+  let(((r errset(obj->objType))
+        (ot nil))
+    when(r ot = car(r))
+    cond(
+      (equal(ot "pin")    "pin")
+      (equal(ot "via")    "via")
+      (equal(ot "path")   "cline")
+      (equal(ot "cline")  "cline")
+      (equal(ot "shape")  "shape")
+      (equal(ot "text")   "text")
+      (equal(ot "symbol") "symbol")
+      (t nil))))
+
+procedure(ACL_geoBBoxRead(obj)
+  ; Returns (bbox err): bbox is the normalized box or nil; err is t
+  ; only when the bBox attribute read itself failed (structural
+  ; failure). A successful read with no usable box yields (nil nil),
+  ; which the caller counts as scan.noBbox, not scan.errors.
+  let(((r errset(obj->bBox)))
+    if(r
+      list(ACL_geoBboxNormalize(car(r)) nil)
+      list(nil t))))
+
+procedure(ACL_geoStrList(v)
+  let(((out nil))
+    cond(
+      (null(v) nil)
+      (listp(v)
+        foreach(x v
+          when(x
+            let(((s if(stringp(x) x sprintf(nil "%s" x))))
+              unless(member(s out) out = cons(s out))))))
+      (t
+        let(((s if(stringp(v) v sprintf(nil "%s" v))))
+          unless(member(s out) out = cons(s out)))))
+    reverse(out)))
+
+procedure(ACL_geoObjLayers(obj kind)
+  cond(
+    (or(equal(kind "pin") equal(kind "via"))
+      let(((r errset(obj->startEnd)))
+        if(r ACL_geoStrList(car(r)) nil)))
+    (t
+      let(((r errset(obj->layer)))
+        if(r ACL_geoStrList(car(r)) nil)))))
+
+procedure(ACL_geoObjNetName(obj)
+  letseq(((r errset(obj->net))
+          (net if(r car(r) nil))
+          (nr nil)
+          (nm nil))
+    when(net
+      nr = errset(net->name)
+      when(nr nm = car(nr)))
+    nm))
+
+procedure(ACL_geoObjRefdes(obj kind)
+  cond(
+    (equal(kind "symbol")
+      let(((r errset(obj->refdes)))
+        if(r car(r) nil)))
+    (equal(kind "pin")
+      letseq(((p errset(obj->parent))
+              (c errset(obj->component))
+              (v nil))
+        when(p v = ACL_geoObjRefdes(car(p) "symbol"))
+        when(and(null(v) c) v = ACL_geoObjRefdes(car(c) "symbol"))
+        v))
+    (t nil)))
+
+procedure(ACL_geoObjPad(obj kind)
+  when(equal(kind "pin")
+    let(((r errset(obj->number)))
+      if(r car(r) nil))))
+
+procedure(ACL_geoObjXy(obj kind)
+  cond(
+    (or(equal(kind "pin") equal(kind "via")
+        equal(kind "text") equal(kind "symbol"))
+      let(((r errset(obj->xy)))
+        if(r car(r) nil)))
+    (equal(kind "cline")
+      letseq(((s errset(obj->segments))
+              (segs if(s car(s) nil))
+              (seg if(segs car(segs) nil))
+              (sr nil)
+              (st nil))
+        when(seg
+          sr = errset(seg->startEnd)
+          when(sr st = car(sr)))
+        if(st car(st) nil)))
+    (equal(kind "shape")
+      let(((br ACL_geoBBoxRead(obj)))
+        if(car(br) list(ACL_geoRowVal(car(br) 0) ACL_geoRowVal(car(br) 1)) nil)))
+    (t nil)))
+
+procedure(ACL_geoObjLastXy(obj kind)
+  when(equal(kind "cline")
+    letseq(((s errset(obj->segments))
+            (segs if(s car(s) nil))
+            (last nil)
+            (sr nil)
+            (st nil))
+      foreach(seg segs last = seg)
+      when(last
+        sr = errset(last->startEnd)
+        when(sr st = car(sr)))
+      when(st cadr(st)))))
+
+procedure(ACL_geoObjSegWidth(obj kind)
+  when(equal(kind "cline")
+    letseq(((s errset(obj->segments))
+            (segs if(s car(s) nil))
+            (mx nil))
+      foreach(seg segs
+        let(((w errset(seg->width)))
+          when(and(w car(w))
+            when(or(null(mx) (car(w) > mx)) mx = car(w)))))
+      mx)))
+
+procedure(ACL_geoFmtCoord(v prec)
+  letseq(((p if(numberp(prec) prec 3))
+          (fmt strcat("%." sprintf(nil "%d" p) "f")))
+    if(numberp(v) sprintf(nil fmt v) "?")))
+
+procedure(ACL_geoFmtPt(pt prec)
+  if(and(listp(pt) length(pt) >= 2)
+    strcat(ACL_geoFmtCoord(car(pt) prec) ","
+           ACL_geoFmtCoord(cadr(pt) prec))
+    "?"))
+
+procedure(ACL_geoKeyText(obj kind prec)
+  letseq(((ref ACL_geoObjRefdes(obj kind))
+          (pad ACL_geoObjPad(obj kind))
+          (layers ACL_geoObjLayers(obj kind))
+          (net ACL_geoObjNetName(obj))
+          (xy ACL_geoObjXy(obj kind))
+          (last ACL_geoObjLastXy(obj kind))
+          (br ACL_geoBBoxRead(obj))
+          (bb car(br))
+          (w ACL_geoObjSegWidth(obj kind))
+          (nm nil)
+          (ly nil))
+    when(layers ly = car(layers))
+    cond(
+      (equal(kind "symbol")
+        or(ref "?"))
+      (equal(kind "pin")
+        strcat(or(ref "?") "." or(pad "?")))
+      (equal(kind "via")
+        let(((nr errset(obj->name)))
+          when(nr nm = car(nr)))
+        strcat("via@" ACL_geoFmtPt(xy prec) "@" or(ly "?")
+               "@" or(nm "?")))
+      (equal(kind "cline")
+        strcat("cline@" or(net "?")
+               "@" ACL_geoFmtPt(xy prec) "-" ACL_geoFmtPt(last prec)
+               "@" or(ly "?")
+               "@" if(numberp(w) sprintf(nil "%L" w) "?")))
+      (equal(kind "text")
+        strcat("text@" ACL_geoFmtPt(xy prec) "@" or(ly "?")))
+      (equal(kind "shape")
+        strcat("shape@" or(net "?")
+               "@" ACL_geoFmtPt(list(ACL_geoRowVal(bb 0) ACL_geoRowVal(bb 1)) prec)
+               "-" ACL_geoFmtPt(list(ACL_geoRowVal(bb 2) ACL_geoRowVal(bb 3)) prec)
+               "@" or(ly "?")))
+      (t "?"))))
+
+procedure(ACL_geoUniqKey(key counts)
+  let(((n ACL_geoGet(counts key 0))
+        (out nil))
+    n = n + 1
+    counts = ACL_geoPut(counts key n)
+    out = if(n == 1 key sprintf(nil "%s#%d" key (n - 1)))
+    list(out counts)))
+
+procedure(ACL_geoBoxOverlap(a b)
+  and(a b
+       ACL_geoRowVal(a 0) <= ACL_geoRowVal(b 2)
+       ACL_geoRowVal(b 0) <= ACL_geoRowVal(a 2)
+       ACL_geoRowVal(a 1) <= ACL_geoRowVal(b 3)
+       ACL_geoRowVal(b 1) <= ACL_geoRowVal(a 3)))
+
+procedure(ACL_geoLayerHit(layers filters)
+  let(((hit null(filters)))
+    unless(null(filters)
+      foreach(w filters
+        when(member(w layers) hit = t)))
+    hit))
+
+procedure(ACL_geoNetHit(net filters)
+  let(((hit null(filters)))
+    unless(null(filters)
+      when(net foreach(w filters when(equal(w net) hit = t))))
+    hit))
+
+procedure(ACL_geoRestoreSelect(savedEnabled savedOn savedSel)
+  let(((en savedEnabled)
+        (ok t))
+    when(and(en null(member("NOALL" en))) en = cons("NOALL" en))
+    when(en
+      unless(errset(axlSetFindFilter(?enabled en ?onButtons savedOn)) ok = nil))
+    unless(errset(axlClearSelSet()) ok = nil)
+    when(savedSel
+      unless(errset(axlAddSelectObject(savedSel)) ok = nil))
+    ok))
+
+procedure(ACL_geoRecall(kinds bbox)
+  letseq(((savedEnabled axlGetFindFilter())
+          (savedOn axlGetFindFilter(t))
+          (savedSel axlGetSelSet())
+          (norm ACL_geoBboxNormalize(bbox))
+          (corners if(norm ACL_geoBboxJson(norm) nil))
+          (sel nil)
+          (design nil))
+    axlClearSelSet()
+    foreach(k kinds
+      let(((f ACL_geoKindFilter(k)))
+        when(and(f corners)
+          axlSetFindFilter(?enabled list("NOALL" f) ?onButtons list(f))
+          axlAddSelectBox(corners))))
+    when(member("texts" kinds)
+      design = errset(axlDBGetDesign())
+      design = if(design car(design) nil)
+      when(design
+        let(((texts errset(design->text)))
+          when(texts
+            foreach(tx car(texts)
+              let(((br ACL_geoBBoxRead(tx)))
+                when(and(car(br) norm
+                         ACL_geoBoxOverlap(car(br) norm))
+                  sel = cons(tx sel))))))))
+    sel = append(sel axlGetSelSet())
+    ACL_geoRestoreSelect(savedEnabled savedOn savedSel)
+    sel))
+
+; ------------------------------------------------------------
+; 2f. ACL_geoRats
+; ------------------------------------------------------------
+
+procedure(ACL_geoInc(alist key)
+  let(((pair assoc(key alist)))
+    if(pair
+      ACL_geoPut(alist key (cadr(pair) + 1))
+      ACL_geoPut(alist key 1))))
+
+procedure(ACL_geoStrCmp(a b)
+  cond(
+    (and(stringp(a) stringp(b)) strcmp(a b))
+    (stringp(a) 1)
+    (stringp(b) -1)
+    (t 0)))
+
+procedure(ACL_geoListIntersect(a b)
+  let(((out nil))
+    foreach(x a
+      when(member(x b) out = cons(x out)))
+    reverse(out)))
+
+procedure(ACL_geoRatSortKey(row)
+  letseq(((net if(car(row) car(row) ""))
+          (fr if(cadr(row) cadr(row) ""))
+          (fp if(caddr(row) caddr(row) ""))
+          (tr if(nth(3 row) nth(3 row) ""))
+          (tp if(nth(4 row) nth(4 row) ""))
+          (lys nth(5 row)))
+    strcat(net "|" fr "|" fp "|" tr "|" tp "|" ACL_jsonVal(lys))))
+
+procedure(ACL_geoRatsNets()
+  letseq(((d errset(axlDBGetDesign()))
+          (dobj nil)
+          (nets nil)
+          (nn nil)
+          (avail nil)
+          (n0 nil)
+          (props nil))
+    when(d dobj = car(d))
+    when(dobj
+      nn = errset(dobj->nets)
+      when(nn nets = car(nn)))
+    when(nets
+      n0 = car(nets)
+      props = errset(n0->?)
+      when(and(props member('ratsnest car(props)))
+        avail = t))
+    list(avail nets)))
+
+procedure(ACL_geoRatsCollect(nets objectCap timeoutSec t0)
+  letseq(((rows nil)
+          (byNet nil)
+          (seen 0)
+          (errors 0)
+          (partial nil)
+          (reason nil)
+          (cappedBy nil)
+          (stopped nil)
+          (netIdx 0)
+          (rr nil)
+          (pr nil)
+          (row nil))
+    foreach(nt nets
+      unless(stopped
+        netIdx++
+        when(and(equal(0 (mod netIdx 32))
+                 (geqp (stringToTime(getCurrentTime()) - t0) timeoutSec))
+          progn(
+            stopped = t
+            partial = t
+            reason = "timeout"
+            cappedBy = nil))
+        unless(stopped
+          rr = errset(nt->ratsnest)
+          when(and(rr car(rr))
+            foreach(rt car(rr)
+              unless(stopped
+                if((seen >= objectCap)
+                  progn(
+                    stopped = t
+                    partial = t
+                    reason = "objectCap"
+                    cappedBy = "objects")
+                  progn(
+                    seen++
+                    pr = errset(rt->pins)
+                    if(and(pr car(pr) (length(car(pr)) >= 2))
+                      letseq(((a car(car(pr)))
+                              (b cadr(car(pr)))
+                              (netName if(nt->name nt->name nil))
+                              (fr ACL_geoObjRefdes(a "pin"))
+                              (fp ACL_geoObjPad(a "pin"))
+                              (tr ACL_geoObjRefdes(b "pin"))
+                              (tp ACL_geoObjPad(b "pin"))
+                              (lys ACL_geoListIntersect(
+                                     ACL_geoObjLayers(a "pin")
+                                     ACL_geoObjLayers(b "pin"))))
+                        rows = cons(list(netName fr fp tr tp
+                                        if(lys lys ACL_jsonEmptyArray))
+                                   rows)
+                        when(netName byNet = ACL_geoInc(byNet netName)))
+                      errors++)))))))))
+    list(reverse(rows) byNet seen errors partial reason cappedBy)))
+
+procedure(ACL_geoRats(@key (limit 25) (maxBytes 8192) (objectCap 20000)
+                         (timeoutMs 2000))
+  letseq(((input list(list("limit" limit) list("maxBytes" maxBytes)
+                           list("objectCap" objectCap)
+                           list("timeoutMs" timeoutMs)))
+          (verr nil)
+          (nn nil)
+          (avail nil)
+          (nets nil)
+          (t0 nil)
+          (timeoutSec nil)
+          (res nil)
+          (rows nil)
+          (byNet nil)
+          (seen 0)
+          (errors 0)
+          (partial nil)
+          (reason nil)
+          (cappedBy nil)
+          (unitsPair nil)
+          (note nil)
+          (sections nil)
+          (scan nil)
+          (meta nil)
+          (elapsed 0)
+          (netRows nil))
+    verr = ACL_geoValidateArgs("rats" input)
+    if(verr
+      ACL_jsonObj(list("ok" 'false) list("error" verr))
+      progn(
+        nn = ACL_geoRatsNets()
+        avail = car(nn)
+        nets = cadr(nn)
+        if(null(avail)
+          ACL_jsonObj(list("ok" 'false)
+                      list("error" "rat enumeration unavailable"))
+          progn(
+            t0 = stringToTime(getCurrentTime())
+            timeoutSec = max(1 fix((timeoutMs + 999) / 1000))
+            res = ACL_geoRatsCollect(nets objectCap timeoutSec t0)
+            rows = car(res)
+            byNet = cadr(res)
+            seen = caddr(res)
+            errors = nth(3 res)
+            partial = nth(4 res)
+            reason = nth(5 res)
+            cappedBy = nth(6 res)
+            when(partial
+              note = append(note list("rats counts are partial")))
+            rows = sort(rows
+              lambda((a b)
+                ACL_geoStrCmp(ACL_geoRatSortKey(a)
+                              ACL_geoRatSortKey(b)) < 0))
+            foreach(pair byNet
+              netRows = cons(list(car(pair) cadr(pair)) netRows))
+            netRows = sort(netRows
+              lambda((a b)
+                if(car(a) != car(b)
+                  cadr(a) > cadr(b)
+                  ACL_geoStrCmp(car(a) car(b)) < 0)))
+            sections = list(
+              list(list("type" "rowset") list("name" "rat_segments")
+                   list("columns" list("net" "from_refdes" "from_pad"
+                                       "to_refdes" "to_pad" "layers"))
+                   list("rows" rows)
+                   list("matched" seen)
+                   list("known" and(null(partial) (errors == 0)))),
+              list(list("type" "aggregate") list("name" "rats_by_net")
+                   list("columns" list("net" "segments"))
+                   list("rows" netRows)))
+            elapsed = max(0 (stringToTime(getCurrentTime()) - t0)) * 1000
+            unitsPair = ACL_geoDesignUnits()
+            scan = list(
+              list("objects" seen)
+              list("noBbox" 0)
+              list("errors" errors)
+              list("elapsedMs" elapsed)
+              list("cappedBy" cappedBy)
+              list("clock" "s")
+              list("objectCap" objectCap)
+              list("pairCap" nil)
+              list("timeoutMs" timeoutMs)
+              list("limit" limit)
+              list("maxBytes" maxBytes))
+            meta = list(
+              list("units" car(unitsPair))
+              list("unitsPrecision" cadr(unitsPair))
+              list("retrieval" "rat-api")
+              list("bbox" nil)
+              list("match" nil)
+              list("complete" if(partial nil t))
+              list("reason" reason)
+              list("changedDuringScan" nil))
+            ACL_geoBuildEnvelope("rats" meta sections scan note maxBytes)))))))
+
+; ------------------------------------------------------------
+; 2g. ACL_geoSummarize
+; ------------------------------------------------------------
+
+procedure(ACL_geoCellLess(a b)
+  letseq(((ax car(a)) (ay cadr(a)) (bx car(b)) (by cadr(b)))
+    if(ax != bx (ax < bx) (ay < by))))
+
+procedure(ACL_geoGridLess(a b)
+  letseq(((ca caddr(a)) (cb caddr(b))
+          (ax car(a)) (bx car(b))
+          (ay cadr(a)) (by cadr(b)))
+    if(ca != cb
+      (ca > cb)
+      if(ax != bx (ax < bx) (ay < by)))))
+
+procedure(ACL_geoDominantKind(kc)
+  let(((best nil) (bn -1) (bk nil))
+    foreach(pair kc
+      let(((k car(pair)) (n cadr(pair)))
+        when(or(n > bn
+                 and(n == bn
+                     or(null(bk) (ACL_geoStrCmp(k bk) < 0))))
+          bn = n
+          bk = k)))
+    or(bk "?")))
+
+procedure(ACL_geoSummarize(bbox cells @key (topN 10) (kinds nil) (layers nil)
+                              (maxBytes 8192) (objectCap 20000)
+                              (timeoutMs 2000))
+  letseq(((input list(list("bbox" bbox) list("cells" cells)
+                           list("topN" topN) list("kinds" kinds)
+                           list("layers" layers) list("maxBytes" maxBytes)
+                           list("objectCap" objectCap)
+                           list("timeoutMs" timeoutMs)))
+          (verr nil)
+          (norm nil)
+          (singKinds nil)
+          (sel nil)
+          (cands nil)
+          (unitsPair nil)
+          (prec 3)
+          (t0 nil)
+          (timeoutSec nil)
+          (x1 0) (y1 0) (x2 0) (y2 0)
+          (w 0) (h 0)
+          (cell 1) (nx 1) (ny 1)
+          (seen 0)
+          (noBbox 0)
+          (errors 0)
+          (outside 0)
+          (partial nil)
+          (reason nil)
+          (cappedBy nil)
+          (timeoutHit nil)
+          (remaining nil)
+          (kindTotals nil)
+          (layerTotals nil)
+          (entries nil)
+          (className nil)
+          (note nil)
+          (sections nil)
+          (scan nil)
+          (meta nil)
+          (elapsed 0))
+    verr = ACL_geoValidateArgs("summarize" input)
+    if(verr
+      ACL_jsonObj(list("ok" 'false) list("error" verr))
+      progn(
+        norm = ACL_geoBboxNormalize(bbox)
+        x1 = ACL_geoRowVal(norm 0)
+        y1 = ACL_geoRowVal(norm 1)
+        x2 = ACL_geoRowVal(norm 2)
+        y2 = ACL_geoRowVal(norm 3)
+        w = x2 - x1
+        h = y2 - y1
+        if(w == 0 && h == 0
+          progn(cell = 1 nx = 1 ny = 1)
+          if(w == 0 || h == 0
+            progn(cell = max(w h) / 64.0
+              nx = if(w == 0 1 max(1 ceiling(w / cell)))
+              ny = if(h == 0 1 max(1 ceiling(h / cell))))
+            progn(cell = max(max(sqrt(w * h / float(cells)) w / 64.0) h / 64.0)
+              nx = max(1 ceiling(w / cell))
+              ny = max(1 ceiling(h / cell)))))
+        kinds = if(kinds kinds '("symbols" "pins" "vias" "clines"))
+        foreach(k kinds singKinds = cons(ACL_geoKindSingular(k) singKinds))
+        singKinds = reverse(singKinds)
+        unitsPair = ACL_geoDesignUnits()
+        when(numberp(cadr(unitsPair)) prec = cadr(unitsPair))
+        t0 = stringToTime(getCurrentTime())
+        timeoutSec = max(1 fix((timeoutMs + 999) / 1000))
+        sel = ACL_geoRecall(kinds norm)
+        foreach(obj sel
+          letseq(((kind ACL_geoObjKind(obj))
+                  (br nil)
+                  (lys nil))
+            when(and(kind member(kind singKinds))
+              br = ACL_geoBBoxRead(obj)
+              lys = ACL_geoObjLayers(obj kind)
+              when(ACL_geoLayerHit(lys layers)
+                cands = cons(list(obj kind br lys) cands)))))
+        cands = reverse(cands)
+        when(length(cands) > objectCap
+          partial = t
+          reason = "objectCap"
+          cappedBy = "objects"
+          cands = ACL_geoTake(cands objectCap))
+        remaining = cands
+        while(and(remaining null(timeoutHit))
+          when(and(equal(0 (mod seen 64))
+                   (geqp (stringToTime(getCurrentTime()) - t0) timeoutSec))
+            timeoutHit = t)
+          if(timeoutHit
+            remaining = nil
+            progn(
+              letseq(((item car(remaining))
+                      (obj car(item))
+                      (kind cadr(item))
+                      (br caddr(item))
+                      (lys cadddr(item))
+                      (bb car(br))
+                      (berr cadr(br)))
+                seen++
+                cond(
+                  (berr errors++)
+                  (null(bb) noBbox++)
+                  (t
+                    letseq(((cx (ACL_geoRowVal(bb 0) + ACL_geoRowVal(bb 2)) / 2.0)
+                            (cy (ACL_geoRowVal(bb 1) + ACL_geoRowVal(bb 3)) / 2.0)
+                            (ix nil)
+                            (iy nil))
+                      if(and(cx >= x1 cx <= x2 cy >= y1 cy <= y2)
+                        progn(
+                          ix = floor((cx - x1) / cell)
+                          iy = floor((cy - y1) / cell)
+                          when(ix >= nx ix = nx - 1)
+                          when(iy >= ny iy = ny - 1)
+                          when(ix < 0 ix = 0)
+                          when(iy < 0 iy = 0)
+                          kindTotals = ACL_geoInc(kindTotals kind)
+                          foreach(ly lys
+                            layerTotals = ACL_geoInc(layerTotals ly))
+                          entries = cons(list(ix iy kind) entries))
+                        outside++)))))
+              remaining = cdr(remaining))))
+        when(timeoutHit
+          partial = t
+          reason = "timeout"
+          cappedBy = nil)
+        entries = sort(reverse(entries) 'ACL_geoCellLess)
+        letseq(((grouped nil)
+                (cur nil)
+                (gx nil)
+                (gy nil)
+                (gc 0)
+                (kc nil))
+          foreach(e entries
+            letseq(((ix car(e)) (iy cadr(e)) (k caddr(e)))
+              if(and(cur (ix == gx) (iy == gy))
+                progn(gc++ kc = ACL_geoInc(kc k))
+                progn(
+                  when(cur grouped = cons(list(gx gy gc kc) grouped))
+                  cur = t gx = ix gy = iy gc = 1 kc = list(list(k 1))))))
+          when(cur grouped = cons(list(gx gy gc kc) grouped))
+          grouped = reverse(grouped)
+          letseq(((kRows nil)
+                  (lRows nil)
+                  (gRows nil)
+                  (hRows nil)
+                  (sortedGrid nil))
+            foreach(pair kindTotals
+              kRows = cons(list(car(pair) cadr(pair)) kRows))
+            kRows = sort(kRows
+              lambda((a b) ACL_geoStrCmp(car(a) car(b)) < 0))
+            foreach(pair layerTotals
+              lRows = cons(list(car(pair) cadr(pair)) lRows))
+            lRows = sort(lRows
+              lambda((a b) ACL_geoStrCmp(car(a) car(b)) < 0))
+            foreach(g grouped
+              gRows = cons(list(car(g) cadr(g) caddr(g) nth(3 g)) gRows))
+            gRows = reverse(gRows)
+            sortedGrid = sort(copy(gRows) 'ACL_geoGridLess)
+            let(((taken 0))
+              foreach(g sortedGrid
+                when(taken < topN
+                  letseq(((ix car(g)) (iy cadr(g)) (cnt caddr(g))
+                          (kc nth(3 g))
+                          (hx nil) (hy nil))
+                    if(w == 0
+                      hx = x1
+                      progn(
+                        hx = x1 + (ix + 0.5) * cell
+                        when(hx > x2 hx = x2)))
+                    if(h == 0
+                      hy = y1
+                      progn(
+                        hy = y1 + (iy + 0.5) * cell
+                        when(hy > y2 hy = y2)))
+                    hRows = cons(list(hx hy cnt ACL_geoDominantKind(kc)) hRows)
+                    taken++))))
+            note = append(note list("per-layer incidence"))
+            note = append(note list(sprintf(nil "cell=%L; nx=%d; ny=%d"
+                                            cell nx ny)))
+            sections = list(
+              list(list("type" "aggregate") list("name" "counts_by_kind")
+                   list("columns" list("kind" "count")) list("rows" kRows)),
+              list(list("type" "aggregate") list("name" "counts_by_layer")
+                   list("columns" list("layer" "count")) list("rows" lRows)),
+              list(list("type" "aggregate") list("name" "grid")
+                   list("columns" list("ix" "iy" "count"))
+                   list("rows" mapcar(lambda((r) list(car(r) cadr(r) caddr(r)))
+                                     gRows))),
+              list(list("type" "aggregate") list("name" "hotspots")
+                   list("columns" list("x" "y" "count" "kind"))
+                   list("rows" reverse(hRows))))))
+        elapsed = max(0 (stringToTime(getCurrentTime()) - t0)) * 1000
+        scan = list(
+          list("objects" seen)
+          list("noBbox" noBbox)
+          list("outsideCenter" outside)
+          list("errors" errors)
+          list("elapsedMs" elapsed)
+          list("cappedBy" cappedBy)
+          list("clock" "s")
+          list("objectCap" objectCap)
+          list("pairCap" nil)
+          list("timeoutMs" timeoutMs)
+          list("limit" nil)
+          list("maxBytes" maxBytes))
+        meta = list(
+          list("units" car(unitsPair))
+          list("unitsPrecision" cadr(unitsPair))
+          list("retrieval" "selection")
+          list("bbox" ACL_geoBboxJson(norm))
+          list("match" "bbox")
+          list("complete" if(partial nil t))
+          list("reason" reason)
+          list("changedDuringScan" nil))
+        ACL_geoBuildEnvelope("summarize" meta sections scan note maxBytes)))))
+
+procedure(ACL_geoNetFind(name)
+  letseq(((hit nil)
+          (d errset(axlDBGetDesign()))
+          (dobj nil)
+          (nets nil)
+          (nn nil))
+    when(d dobj = car(d))
+    when(dobj
+      nn = errset(dobj->nets)
+      when(nn nets = car(nn)))
+    foreach(nt nets
+      when(null(hit)
+        let(((nm errset(nt->name)))
+          when(and(nm car(nm) (car(nm) == name))
+            hit = nt))))
+    hit))
+
+procedure(ACL_geoDbKey(obj)
+  sprintf(nil "%L" obj))
+
+procedure(ACL_geoNetPaths(nobj)
+  letseq(((out nil)
+          (seen nil)
+          (k nil))
+    when(nobj->branches
+      foreach(br nobj->branches
+        when(br->children
+          foreach(ch br->children
+            letseq(((ot errset(ch->objType))
+                    (oty if(ot car(ot) nil))
+                    (isPath if(oty (oty == "path") nil))
+                    (isCline if(oty (oty == "cline") nil))
+                    (isArc if(oty (oty == "arc") nil)))
+              when(or(isPath isCline isArc)
+                progn(
+                  k = ACL_geoDbKey(ch)
+                  unless(member(k seen)
+                    seen = cons(k seen)
+                    out = cons(ch out)))))))))
+    reverse(out)))
+
+procedure(ACL_geoSegLen(seg)
+  letseq(((se errset(seg->startEnd))
+          (pts if(se car(se) nil))
+          (a nil)
+          (b nil))
+    when(and(pts (length(pts) >= 2))
+      progn(
+        a = car(pts)
+        b = cadr(pts)))
+    when(and(a b) axlDistance(a b))))
+
+procedure(ACL_geoArcLen(obj)
+  letseq(((r errset(obj->radius))
+          (rr if(r car(r) nil))
+          (se errset(obj->startEnd))
+          (pts if(se car(se) nil))
+          (chord nil)
+          (ratio nil)
+          (x nil)
+          (arcLen nil))
+    when(and(pts (length(pts) >= 2))
+      chord = axlDistance(car(pts) cadr(pts)))
+    if(and(rr chord (rr > 0))
+      progn(
+        ratio = chord / (2.0 * rr)
+        when(ratio > 1.0 ratio = 1.0)
+        x = errset(asin(ratio))
+        arcLen = if(x rr * 2.0 * car(x) chord))
+      arcLen = chord)
+    arcLen))
+
+procedure(ACL_geoObjLen(obj)
+  letseq(((segs errset(obj->segments))
+          (lst if(segs car(segs) nil))
+          (ot obj->objType)
+          (tot 0)
+          (any nil))
+    if(equal(ot "arc")
+      tot = ACL_geoArcLen(obj)
+      progn(
+        when(lst
+          foreach(seg lst
+            letseq(((l ACL_geoSegLen(seg)))
+              when(l
+                progn(
+                  tot = tot + l
+                  any = t)))))
+        unless(any tot = ACL_geoArcLen(obj))))
+    tot))
+
+procedure(ACL_geoSegLayer(seg obj)
+  letseq(((sl errset(seg->layer))
+          (ol errset(obj->layer))
+          (lys nil))
+    when(sl lys = ACL_geoStrList(car(sl)))
+    unless(lys
+      when(ol lys = ACL_geoStrList(car(ol))))
+    if(lys car(lys) "?")))
+
+procedure(ACL_geoNetPins(nobj cap)
+  letseq(((rows nil)
+          (n 0)
+          (over nil)
+          (ps errset(axlPinsOfNet(nobj nil))))
+    when(ps
+      foreach(p car(ps)
+        n++
+        when(n > cap over = t)
+        unless(over
+          letseq(((ref ACL_geoObjRefdes(p "pin"))
+                  (pad ACL_geoObjPad(p "pin"))
+                  (lys ACL_geoObjLayers(p "pin"))
+                  (xy ACL_geoObjXy(p "pin")))
+            rows = cons(list(ref pad
+                             if(lys lys ACL_jsonEmptyArray)
+                             if(xy car(xy) nil)
+                             if(xy cadr(xy) nil))
+                       rows)))))
+    list(reverse(rows) n over)))
+
+procedure(ACL_geoAddObjLen(obj totals)
+  letseq(((segs errset(obj->segments))
+          (lst if(segs car(segs) nil))
+          (done nil))
+    when(lst
+      foreach(seg lst
+        letseq(((l ACL_geoSegLen(seg))
+                (ly ACL_geoSegLayer(seg obj)))
+          when(l
+            progn(
+              totals = ACL_geoPut(totals ly
+                (ACL_geoGet(totals ly 0) + l))
+              done = t)))))
+    unless(done
+      letseq(((ln ACL_geoObjLen(obj))
+              (lys ACL_geoObjLayers(obj "cline"))
+              (ly if(lys car(lys) "?")))
+        when(ln
+          totals = ACL_geoPut(totals ly
+            (ACL_geoGet(totals ly 0) + ln)))))
+    totals))
+
+procedure(ACL_geoNetLenRows(paths)
+  let(((totals nil))
+    foreach(obj paths
+      totals = ACL_geoAddObjLen(obj totals))
+    totals))
+
+procedure(ACL_geoNetRats(nobj)
+  letseq(((avail nil)
+          (rows nil)
+          (n 0)
+          (props errset(nobj->?))
+          (rr nil))
+    when(and(props member('ratsnest car(props)))
+      avail = t)
+    when(avail
+      rr = errset(nobj->ratsnest)
+      when(and(rr car(rr))
+        foreach(rt car(rr)
+          letseq(((pr errset(rt->pins)))
+            when(and(pr car(pr) (length(car(pr)) >= 2))
+              letseq(((a car(car(pr)))
+                      (b cadr(car(pr))))
+                n++
+                rows = cons(list(
+                  ACL_geoObjRefdes(a "pin")
+                  ACL_geoObjPad(a "pin")
+                  ACL_geoObjRefdes(b "pin")
+                  ACL_geoObjPad(b "pin")) rows)))))))
+    list(avail reverse(rows) n)))
+
+procedure(ACL_geoNet(net @key (includeRats nil) (limit 25)
+                         (maxBytes 8192) (objectCap 5000) (timeoutMs 2000))
+  letseq(((input list(list("net" net) list("includeRats" includeRats)
+                           list("limit" limit) list("maxBytes" maxBytes)
+                           list("objectCap" objectCap)
+                           list("timeoutMs" timeoutMs)))
+          (verr nil)
+          (nobj nil)
+          (unitsPair nil)
+          (t0 nil)
+          (timeoutSec nil)
+          (pins nil)
+          (pinRows nil)
+          (npins 0)
+          (over nil)
+          (paths nil)
+          (npaths 0)
+          (lenTotals nil)
+          (rats nil)
+          (ratOk nil)
+          (ratRows nil)
+          (nrats 0)
+          (need 0)
+          (timeoutHit nil)
+          (note nil)
+          (sections nil)
+          (scan nil)
+          (meta nil)
+          (elapsed 0))
+    verr = ACL_geoValidateArgs("net" input)
+    if(verr
+      ACL_jsonObj(list("ok" 'false) list("error" verr))
+      progn(
+        nobj = ACL_geoNetFind(net)
+        if(null(nobj)
+          ACL_jsonObj(list("ok" 'false)
+                      list("error" strcat("net not found: " net)))
+          progn(
+            t0 = stringToTime(getCurrentTime())
+            timeoutSec = max(1 fix((timeoutMs + 999) / 1000))
+            unitsPair = ACL_geoDesignUnits()
+            pins = ACL_geoNetPins(nobj objectCap)
+            pinRows = car(pins)
+            npins = cadr(pins)
+            over = caddr(pins)
+            paths = ACL_geoNetPaths(nobj)
+            npaths = length(paths)
+            when(includeRats
+              rats = ACL_geoNetRats(nobj)
+              ratOk = car(rats)
+              ratRows = cadr(rats)
+              nrats = caddr(rats))
+            need = npins + npaths + if(includeRats nrats 0)
+            if(or(over (need > objectCap))
+              ACL_jsonObj(list("ok" 'false)
+                list("error" strcat("objectCap exceeded for net " net
+                  " (" sprintf(nil "%d" need)
+                  " > " sprintf(nil "%d" objectCap) ")")))
+              progn(
+                when((geqp (stringToTime(getCurrentTime()) - t0) timeoutSec)
+                  timeoutHit = t)
+                lenTotals = ACL_geoNetLenRows(paths)
+                letseq(((lr nil)
+                        (sect nil))
+                  foreach(pair lenTotals
+                    lr = cons(list(car(pair) cadr(pair)) lr))
+                  lr = sort(lr
+                    lambda((a b) ACL_geoStrCmp(car(a) car(b)) < 0))
+                  sect = list(list("type" "aggregate")
+                              list("name" "length_by_layer")
+                              list("columns" list("layer" "length"))
+                              list("rows" lr)
+                              list("truncateNote"
+                                "length_by_layer truncated; sum is not total length"))
+                  sections = cons(sect sections))
+                sections = cons(
+                  list(list("type" "rowset") list("name" "pins")
+                       list("columns" list("refdes" "pad" "layers" "x" "y"))
+                       list("rows" pinRows)
+                       list("matched" npins)
+                       list("known" t))
+                  sections)
+                when(ratOk
+                  sections = append(sections
+                    list(list(list("type" "rowset") list("name" "unrouted")
+                              list("columns" list("from_refdes" "from_pad"
+                                                  "to_refdes" "to_pad"))
+                              list("rows" ratRows)
+                              list("matched" nrats)
+                              list("known" t)))))
+                unless(ratOk
+                  when(includeRats
+                    note = append(note list("rat query unavailable"))))
+                elapsed = max(0 (stringToTime(getCurrentTime()) - t0)) * 1000
+                scan = list(
+                  list("objects" need)
+                  list("noBbox" 0)
+                  list("errors" 0)
+                  list("elapsedMs" elapsed)
+                  list("cappedBy" nil)
+                  list("clock" "s")
+                  list("objectCap" objectCap)
+                  list("pairCap" nil)
+                  list("timeoutMs" timeoutMs)
+                  list("limit" limit)
+                  list("maxBytes" maxBytes))
+                meta = list(
+                  list("units" car(unitsPair))
+                  list("unitsPrecision" cadr(unitsPair))
+                  list("retrieval" "net-api")
+                  list("bbox" nil)
+                  list("match" nil)
+                  list("complete" t)
+                  list("reason" nil)
+                  list("changedDuringScan" nil))
+                if(timeoutHit
+                  ACL_jsonObj(list("ok" 'false)
+                              list("reason" "timeout")
+                              list("error" "net scan timed out"))
+                  ACL_geoBuildEnvelope("net" meta sections scan note
+                                     maxBytes))))))))))
+
+; ------------------------------------------------------------
+; 2f. ACL_geoQueryBox
+; ------------------------------------------------------------
+
+procedure(ACL_geoQueryBox(bbox @key (kinds nil) (layers nil) (nets nil)
+                             (limit 25) (maxBytes 8192) (objectCap 20000)
+                             (timeoutMs 2000))
+  letseq(((input list(list("bbox" bbox) list("kinds" kinds)
+                           list("layers" layers) list("nets" nets)
+                           list("limit" limit) list("maxBytes" maxBytes)
+                           list("objectCap" objectCap) list("timeoutMs" timeoutMs)))
+          (verr nil)
+          (norm nil)
+          (singKinds nil)
+          (sel nil)
+          (filtered nil)
+          (rows nil)
+          (keyCounts nil)
+          (unitsPair nil)
+          (t0 nil)
+          (timeoutSec nil)
+          (timeoutHit nil)
+          (partial nil)
+          (reason nil)
+          (cappedBy nil)
+          (seen 0)
+          (noBbox 0)
+          (errors 0)
+          (matched 0)
+          (rotated 0)
+          (remaining nil)
+          (elapsed 0)
+          (note nil)
+          (scan nil)
+          (meta nil)
+          (sec nil)
+          (prec 3))
+    verr = ACL_geoValidateArgs("query" input)
+    if(verr
+      ACL_jsonObj(list("ok" 'false) list("error" verr))
+      progn(
+        norm = ACL_geoBboxNormalize(bbox)
+        kinds = if(kinds kinds '("symbols" "pins" "vias" "clines"))
+        foreach(k kinds singKinds = cons(ACL_geoKindSingular(k) singKinds))
+        singKinds = reverse(singKinds)
+        unitsPair = ACL_geoDesignUnits()
+        when(numberp(cadr(unitsPair)) prec = cadr(unitsPair))
+        t0 = stringToTime(getCurrentTime())
+        timeoutSec = max(1 fix((timeoutMs + 999) / 1000))
+        sel = ACL_geoRecall(kinds norm)
+        foreach(obj sel
+          letseq(((kind ACL_geoObjKind(obj))
+                  (br nil)
+                  (lys nil)
+                  (netn nil))
+            when(and(kind member(kind singKinds))
+              progn(
+                br = ACL_geoBBoxRead(obj)
+                lys = ACL_geoObjLayers(obj kind)
+                netn = ACL_geoObjNetName(obj)
+                when(and(ACL_geoLayerHit(lys layers)
+                         (ACL_geoNetHit netn nets))
+                  filtered = cons(list(obj kind br lys netn) filtered))))))
+        filtered = reverse(filtered)
+        when(length(filtered) > objectCap
+          progn(
+            partial = t
+            reason = "objectCap"
+            cappedBy = "objects"
+            filtered = ACL_geoTake(filtered objectCap)))
+        when(layers
+          note = append(note list("layer class expansion unavailable; layers matched by explicit name only")))
+        remaining = filtered
+        while(remaining
+          when(and(equal(0 (mod seen 64))
+                   (geqp (stringToTime(getCurrentTime()) - t0) timeoutSec))
+            timeoutHit = t)
+          if(timeoutHit
+            remaining = nil
+            progn(
+              letseq(((item car(remaining))
+                      (obj car(item))
+                      (kind cadr(item))
+                      (br caddr(item))
+                      (lys cadddr(item))
+                      (netn car(cddr(cddr(item))))
+                      (bb car(br))
+                      (bErr cadr(br))
+                      (xy nil)
+                      (last nil)
+                      (w 0)
+                      (h 0)
+                      (rot nil)
+                      (key nil)
+                      (uk nil))
+                seen++
+                matched++
+                if(bErr
+                  errors++
+                  if(null(bb)
+                    noBbox++
+                    progn(
+                      xy = ACL_geoObjXy(obj kind)
+                      w = ACL_geoRowVal(bb 2) - ACL_geoRowVal(bb 0)
+                      h = ACL_geoRowVal(bb 3) - ACL_geoRowVal(bb 1)
+                      when(equal(kind "symbol")
+                        let(((rr errset(obj->rotation)))
+                          when(rr rot = car(rr))
+                          when(and(rot (rot != 0)) rotated++)))
+                      key = ACL_geoKeyText(obj kind prec)
+                      uk = ACL_geoUniqKey(key keyCounts)
+                      keyCounts = cadr(uk)
+                      rows = cons(list(kind car(uk)
+                                       ACL_geoObjRefdes(obj kind)
+                                       ACL_geoObjPad(obj kind)
+                                       if(lys lys ACL_jsonEmptyArray)
+                                       netn
+                                       if(xy car(xy) nil)
+                                       if(xy cadr(xy) nil)
+                                       w h rot)
+                                  rows))))
+              remaining = cdr(remaining)))))
+        when(timeoutHit
+          progn(
+            partial = t
+            reason = "timeout"
+            cappedBy = nil))
+        when(rotated > 0
+          note = append(note list(sprintf(nil
+            "rotated symbols: %d; bbox may overcount" rotated))))
+        elapsed = max(0 (stringToTime(getCurrentTime()) - t0)) * 1000
+        scan = list(
+          list("objects" seen)
+          list("noBbox" noBbox)
+          list("errors" errors)
+          list("elapsedMs" elapsed)
+          list("cappedBy" cappedBy)
+          list("clock" "s")
+          list("objectCap" objectCap)
+          list("pairCap" nil)
+          list("timeoutMs" timeoutMs)
+          list("limit" limit)
+          list("maxBytes" maxBytes))
+        meta = list(
+          list("units" car(unitsPair))
+          list("unitsPrecision" cadr(unitsPair))
+          list("retrieval" "selection")
+          list("bbox" ACL_geoBboxJson(norm))
+          list("match" "bbox")
+          list("complete" if(partial nil t))
+          list("reason" reason)
+          list("changedDuringScan" nil))
+        sec = list(list("type" "rowset") list("name" "objects")
+                   list("columns" list("kind" "key" "refdes" "pad" "layers"
+                                       "net" "x" "y" "w" "h" "rot"))
+                   list("rows" reverse(rows))
+                   list("matched" matched)
+                   list("known" and(null(partial) (errors == 0))))
+        ACL_geoBuildEnvelope("query" meta list(sec) scan note maxBytes)))))
+
+
+
+; ------------------------------------------------------------
+; 2i. ACL_geoGap
+; ------------------------------------------------------------
+
+procedure(ACL_geoRoundTo(v prec)
+  letseq(((p if(numberp(prec) prec 3))
+          (s 1.0))
+    for(i 1 p s = s * 10.0)
+    fix(v * s + 0.5) / s))
+
+procedure(ACL_geoGapResolve(v prec)
+  letseq(((r nil)
+          (parsed nil)
+          (n nil)
+          (numPart nil)
+          (pp nil))
+    cond(
+      (numberp(v) n = v)
+      (stringp(v)
+        r = errset(axlMKSStr2UU(v))
+        when(and(r car(r) stringp(car(r)))
+          parsed = ACL_jParseNum(car(r) 1)
+          when(parsed n = car(parsed)))
+        unless(numberp(n)
+          numPart = pcreReplace(ACL_geoUnitSuffixRe v "" 0)
+          pp = ACL_jParseNum(numPart 1)
+          when(pp n = car(pp))))
+      (t nil))
+    when(numberp(n) n = ACL_geoRoundTo(n prec))
+    n))
+
+procedure(ACL_geoPlistGet(pl key)
+  let(((out nil) (n 0) (i 0))
+    when(listp(pl)
+      n = length(pl)
+      while(i < n
+        when((nth(i pl) == key)
+          when(and((i + 1) < n) out = nth(i + 1 pl)))
+        i = i + 1))
+    out))
+
+procedure(ACL_geoAirGapEnhanced(a b layer)
+  letseq(((raw errset(axlAirGap(a b layer 'enhanced)))
+          (v nil)
+          (pair nil)
+          (ag nil)
+          (l1 nil)
+          (l2 nil)
+          (p1 nil)
+          (p2 nil))
+    when(raw
+      v = car(raw)
+      when(listp(v)
+        ag = ACL_geoPlistGet(v 'airgap)
+        p1 = ACL_geoPlistGet(v 'location1)
+        p2 = ACL_geoPlistGet(v 'location2)
+        l1 = ACL_geoPlistGet(v 'layer1)
+        l2 = ACL_geoPlistGet(v 'layer2)))
+    list(if(numberp(ag) ag nil) p1 p2 l1 l2)))
+
+procedure(ACL_geoAirGapDefault(a b)
+  letseq(((raw errset(axlAirGap(a b)))
+          (v nil))
+    when(raw
+      v = car(raw)
+      when(and(listp(v) (length(v) >= 3) numberp(caddr(v)))
+        list(caddr(v) car(v) cadr(v) nil nil)))))
+
+procedure(ACL_geoAirGapPair(a b layersA layersB)
+  letseq(((common ACL_geoListIntersect(layersA layersB))
+          (layer nil)
+          (enh nil)
+          (ag nil)
+          (p1 nil)
+          (p2 nil)
+          (l1 nil)
+          (l2 nil)
+          (mode nil)
+          (def nil))
+    when(common layer = car(common))
+    when(layer
+      enh = ACL_geoAirGapEnhanced(a b layer)
+      when(numberp(car(enh))
+        ag = car(enh)
+        p1 = cadr(enh)
+        p2 = caddr(enh)
+        l1 = cadddr(enh)
+        l2 = nth(4 enh)
+        mode = "enhanced"))
+    unless(numberp(ag)
+      def = ACL_geoAirGapDefault(a b)
+      when(and(def numberp(car(def)))
+        ag = car(def)
+        p1 = cadr(def)
+        p2 = caddr(def)
+        mode = "default"))
+    unless(l1
+      when(and(common (length(common) == 1))
+        l1 = car(common)))
+    list(ag mode p1 p2 l1 l2)))
+
+procedure(ACL_geoOverlapValue(a b)
+  letseq(((raw errset(axlAirGap(a b 'overlap)))
+          (v nil)
+          (ov nil)
+          (d nil))
+    when(raw
+      v = car(raw)
+      cond(
+        (and(listp(v) (length(v) >= 3) numberp(caddr(v))) d = caddr(v))
+        (listp(v)
+          ov = ACL_geoPlistGet(v 'overlap))))
+    when(numberp(d)
+      cond(
+        (d < 0 ov = -1)
+        (d == 0 ov = 0)
+        (t ov = 1)))
+    ov))
+
+procedure(ACL_geoGapCmp(a b)
+  letseq(((oa car(a)) (ob car(b))
+          (ga cadr(a)) (gb cadr(b))
+          (sa caddr(a)) (ta cadddr(a))
+          (sb caddr(b)) (tb cadddr(b))
+          (r 0))
+    cond(
+      (and(null(oa) ob) r = -1)
+      (and(oa null(ob)) r = 1)
+      (and(oa ob)
+        r = cond(
+              ((sa < sb) -1)
+              ((sa > sb) 1)
+              ((ta < tb) -1)
+              ((ta > tb) 1)
+              (t 0)))
+      (and(numberp(ga) numberp(gb) (ga < gb)) r = -1)
+      (and(numberp(ga) numberp(gb) (ga > gb)) r = 1)
+      (and(null(ga) numberp(gb)) r = 1)
+      (and(numberp(ga) null(gb)) r = -1)
+      ((sa < sb) r = -1)
+      ((sa > sb) r = 1)
+      ((ta < tb) r = -1)
+      ((ta > tb) r = 1)
+      (t r = 0))
+    r))
+
+procedure(ACL_geoGapSymbols(wanted)
+  letseq(((d errset(axlDBGetDesign()))
+          (dobj if(d car(d) nil))
+          (syms nil)
+          (out nil)
+          (missing nil))
+    when(dobj
+      syms = errset(dobj->symbols)
+      when(syms syms = car(syms)))
+    foreach(want wanted
+      let(((hit nil))
+        when(syms
+          foreach(s syms
+            unless(hit
+              let(((r errset(s->refdes)))
+                when(and(r car(r) (car(r) == want))
+                  hit = s)))))
+        if(hit out = cons(hit out) missing = cons(want missing))))
+    list(reverse(out) reverse(missing))))
+
+procedure(ACL_geoGapPins(syms)
+  let(((out nil))
+    foreach(s syms
+      let(((pr errset(s->pins)))
+        when(pr
+          foreach(p car(pr) out = cons(p out)))))
+    reverse(out)))
+
+procedure(ACL_geoGapKey(obj kind prec counts)
+  ACL_geoUniqKey(ACL_geoKeyText(obj kind prec) counts))
+
+procedure(ACL_geoGap(maxGap @key (bbox nil) (refdes nil) (kinds nil)
+                         (layers nil) (nets nil) (sameNet nil) (overlap nil)
+                         (limit 25) (maxBytes 8192) (objectCap 20000)
+                         (pairCap 200000) (timeoutMs 3000))
+  letseq(((input list(list("maxGap" maxGap) list("bbox" bbox)
+                           list("refdes" refdes) list("kinds" kinds)
+                           list("layers" layers) list("nets" nets)
+                           list("sameNet" sameNet) list("overlap" overlap)
+                           list("limit" limit) list("maxBytes" maxBytes)
+                           list("objectCap" objectCap)
+                           list("pairCap" pairCap)
+                           list("timeoutMs" timeoutMs)))
+          (verr nil)
+          (normal nil)
+          (prec 3)
+          (unitsPair nil)
+          (maxResolved nil)
+          (t0 nil)
+          (timeoutSec nil)
+          (kindList nil)
+          (singKinds nil)
+          (inputObjs nil)
+          (candObjs nil)
+          (objects 0)
+          (noBbox 0)
+          (errors 0)
+          (pairs 0)
+          (pairErrors 0)
+          (overlapFails 0)
+          (partial nil)
+          (reason nil)
+          (cappedBy nil)
+          (stopped nil)
+          (records nil)
+          (keyCounts nil)
+          (note nil)
+          (sections nil)
+          (scan nil)
+          (meta nil)
+          (elapsed 0)
+          (nSyms nil)
+          (missing nil)
+          (syms nil)
+          (matchMode nil)
+          (i 0)
+          (j 0)
+          (n 0))
+    verr = ACL_geoValidateArgs("gap" input)
+    if(verr
+      ACL_jsonObj(list("ok" 'false) list("error" verr))
+      progn(
+        unitsPair = ACL_geoDesignUnits()
+        when(numberp(cadr(unitsPair)) prec = cadr(unitsPair))
+        maxResolved = ACL_geoGapResolve(maxGap prec)
+        if(or(null(maxResolved)
+              and(numberp(maxResolved) (maxResolved <= 0)))
+          ACL_jsonObj(list("ok" 'false)
+                      list("error" if(numberp(maxResolved)
+                                      "maxGap resolved to non-positive value"
+                                      "maxGap could not be resolved")))
+          progn(
+            kindList = if(kinds kinds ACL_geoGapKinds)
+            singKinds = nil
+            foreach(k kindList singKinds = cons(ACL_geoKindSingular(k) singKinds))
+            singKinds = reverse(singKinds)
+            t0 = stringToTime(getCurrentTime())
+            timeoutSec = max(1 fix((timeoutMs + 999) / 1000))
+            cond(
+              (bbox
+                normal = ACL_geoBboxNormalize(bbox)
+                inputObjs = ACL_geoRecall(kindList normal)
+                matchMode = "bbox")
+              (refdes
+                nSyms = ACL_geoGapSymbols(refdes)
+                syms = car(nSyms)
+                missing = cadr(nSyms)
+                inputObjs = ACL_geoGapPins(syms)
+                matchMode = "refdes")
+              (t nil))
+            if(missing
+              progn(
+                verr = "refdes not found: "
+                foreach(m missing verr = strcat(verr m " "))
+                ACL_jsonObj(list("ok" 'false) list("error" verr)))
+              progn(
+                let(((filt nil))
+                  foreach(obj inputObjs
+                    letseq(((kind ACL_geoObjKind(obj))
+                            (bbRes ACL_geoBBoxRead(obj))
+                            (lys ACL_geoObjLayers(obj kind))
+                            (netn ACL_geoObjNetName(obj))
+                            (kindOk nil)
+                            (layerOk nil)
+                            (netOk nil))
+                      when(kind
+                        progn(
+                          when(cadr(bbRes) errors++)
+                          unless(car(bbRes) noBbox++)
+                          kindOk = member(kind singKinds)
+                          layerOk = ACL_geoLayerHit(lys layers)
+                          netOk = ACL_geoNetHit(netn nets)
+                          when(and(kindOk layerOk netOk)
+                            filt = cons(obj filt))))))
+                  inputObjs = reverse(filt))
+                objects = length(inputObjs)
+                if((objects > objectCap)
+                  ACL_jsonObj(list("ok" 'false)
+                    list("error" sprintf(nil
+                      "objectCap exceeded: %d > %d" objects objectCap)))
+                  progn(
+                    if(equal(matchMode "bbox")
+                      candObjs = ACL_geoRecall(kindList
+                        list(ACL_geoRowVal(normal 0) - maxResolved
+                             ACL_geoRowVal(normal 1) - maxResolved
+                             ACL_geoRowVal(normal 2) + maxResolved
+                             ACL_geoRowVal(normal 3) + maxResolved))
+                      candObjs = inputObjs)
+                    let(((cfilt nil) (seen nil))
+                      foreach(obj candObjs
+                        letseq(((kind ACL_geoObjKind(obj))
+                                (lys ACL_geoObjLayers(obj kind))
+                                (netn ACL_geoObjNetName(obj))
+                                (ky ACL_geoDbKey(obj))
+                                (kindOk nil)
+                                (layerOk nil)
+                                (netOk nil))
+                          when(kind
+                            progn(
+                              kindOk = member(kind singKinds)
+                              layerOk = ACL_geoLayerHit(lys layers)
+                              netOk = ACL_geoNetHit(netn nets)
+                              when(and(kindOk layerOk netOk)
+                                unless(member(ky seen)
+                                  seen = cons(ky seen)
+                                  cfilt = cons(obj cfilt)))))))
+                      candObjs = reverse(cfilt))
+                    n = length(candObjs)
+                    i = -1
+                    foreach(oa candObjs
+                      i++
+                      j = -1
+                      foreach(ob candObjs
+                        j++
+                        when(and(null(stopped) (j > i))
+                          letseq(((na ACL_geoObjNetName(oa))
+                                  (nb ACL_geoObjNetName(ob))
+                                  (same nil)
+                                  (bp nil)
+                                  (gapVal nil)
+                                  (mode nil)
+                                  (p1 nil)
+                                  (p2 nil)
+                                  (l1 nil)
+                                  (l2 nil)
+                                  (ov nil)
+                                  (keep nil)
+                                  (ovOnly nil)
+                                  (k1 nil)
+                                  (k2 nil)
+                                  (uk nil)
+                                  (row nil))
+                          same = and(null(sameNet) na nb (na == nb))
+                          unless(same
+                            progn(
+                              when(equal(0 (mod pairs 64))
+                                progn(
+                                  when((geqp (stringToTime(getCurrentTime()) - t0) timeoutSec)
+                                    stopped = t
+                                    partial = t
+                                    reason = "timeout"
+                                    cappedBy = nil)))
+                              unless(stopped
+                                progn(
+                                  when(pairs >= pairCap
+                                    stopped = t
+                                    partial = t
+                                    reason = "pairCap"
+                                    cappedBy = "pairs")
+                                  unless(stopped
+                                    progn(
+                                      bp = ACL_geoAirGapPair(oa ob
+                                             ACL_geoObjLayers(oa (ACL_geoObjKind oa))
+                                             ACL_geoObjLayers(ob (ACL_geoObjKind ob)))
+                                      pairs++
+                                      gapVal = car(bp)
+                                      mode = cadr(bp)
+                                      p1 = caddr(bp)
+                                      p2 = cadddr(bp)
+                                      l1 = nth(4 bp)
+                                      l2 = nth(5 bp)
+                                      when(equal(mode "default")
+                                        unless(member("gap: default mode" note)
+                                          note = append(note list("gap: default mode"))))
+                                      when(and(l1 l2 (l1 != l2))
+                                        let(((cn strcat("gap crosses layers: " l1 " -> " l2)))
+                                          unless(member(cn note)
+                                            note = append(note list(cn)))))
+                                      when(overlap
+                                        progn(
+                                          ov = ACL_geoOverlapValue(oa ob)
+                                          when(null(ov) overlapFails++)))
+                                      when(numberp(gapVal)
+                                        when(gapVal <= maxResolved
+                                          keep = t))
+                                      when(and(null(keep) overlap numberp(ov) (ov <= 0))
+                                        keep = t
+                                        ovOnly = t)
+                                      when(null(gapVal)
+                                        pairErrors++)
+                                      when(keep
+                                        progn(
+                                          let(((kr errset(ACL_geoGapKey(oa (ACL_geoObjKind oa) prec keyCounts))))
+                                            when(and(kr car(kr))
+                                              uk = car(kr)
+                                              k1 = car(uk)
+                                              keyCounts = cadr(uk)))
+                                          let(((kr errset(ACL_geoGapKey(ob (ACL_geoObjKind ob) prec keyCounts))))
+                                            when(and(kr car(kr))
+                                              uk = car(kr)
+                                              k2 = car(uk)
+                                              keyCounts = cadr(uk)))
+                                          row = list(
+                                            if(numberp(gapVal) gapVal nil)
+                                            ov
+                                            ACL_geoObjKind(oa) k1
+                                            ACL_geoObjKind(ob) k2
+                                            l1
+                                            if(p1 car(p1) nil)
+                                            if(p1 cadr(p1) nil)
+                                            if(p2 car(p2) nil)
+                                            if(p2 cadr(p2) nil))
+                                          records = cons(list(ovOnly gapVal i j row) records)
+                          )
+                        )
+                      )
+                    )
+                          )
+                          )
+                          )
+                          )
+                          )
+                          )
+                          )
+                          )
+                    records = reverse(records)
+                    records = sort(records
+                      lambda((a b) (ACL_geoGapCmp(a b) < 0)))
+                    letseq(((shownRecs (ACL_geoTake records limit))
+                            (allRows nil)
+                            (totalOv 0)
+                            (shownOv 0)
+                            (cutOv 0)
+                            (sec nil))
+                      foreach(item shownRecs
+                        when(car(item) shownOv++))
+                      foreach(item records
+                        allRows = cons(nth(4 item) allRows)
+                        when(car(item) totalOv++))
+                      allRows = reverse(allRows)
+                      when(totalOv > shownOv
+                        cutOv = totalOv - shownOv
+                        note = append(note list(sprintf(nil
+                          "overlap rows cut by limit: %d" cutOv))))
+                      when(equal(matchMode "bbox")
+                        note = append(note list("pairs may straddle bbox by up to maxGap")))
+                      when(and(equal(matchMode "refdes") null(sameNet))
+                        note = append(note list("refdes mode: same-net pins excluded")))
+                      when(overlap
+                        note = append(note list("overlap applies to listed pairs only")))
+                      when(and(overlap (overlapFails > 0))
+                        note = append(note list(sprintf(nil
+                          "overlap incomplete: %d pair(s)" overlapFails))))
+                      when(partial
+                        note = append(note list("gaps are partial")))
+                      sec = list(list("type" "rowset")
+                                 list("name" "gaps")
+                                 list("columns" list("gap" "overlap" "kind1"
+                                                     "key1" "kind2" "key2"
+                                                     "layer" "x1" "y1" "x2" "y2"))
+                                 list("rows" allRows)
+                                 list("matched" length(records))
+                                 list("known" and(null(partial) (errors == 0)
+                                                  (pairErrors == 0))))
+                      when(overlap
+                        sec = append(sec list(list("overlapKnown"
+                                                   and(null(partial)
+                                                        (overlapFails == 0))
+                                              list("overlapOnlyRows" totalOv)))))
+                      sections = list(sec)
+                      elapsed = max(0 (stringToTime(getCurrentTime()) - t0)) * 1000
+                      scan = list(
+                        list("objects" objects)
+                        list("noBbox" noBbox)
+                        list("errors" errors)
+                        list("pairErrors" pairErrors)
+                        list("pairs" pairs)
+                        list("elapsedMs" elapsed)
+                        list("cappedBy" cappedBy)
+                        list("clock" "s")
+                        list("objectCap" objectCap)
+                        list("pairCap" pairCap)
+                        list("timeoutMs" timeoutMs)
+                        list("limit" limit)
+                        list("maxBytes" maxBytes))
+                      meta = list(
+                        list("units" car(unitsPair))
+                        list("unitsPrecision" prec)
+                        list("retrieval" "selection")
+                        list("bbox" if(equal(matchMode "bbox")
+                                     ACL_geoBboxJson(normal) nil))
+                        list("match" if(equal(matchMode "bbox") "bbox" nil))
+                        list("complete" if(partial nil t))
+                        list("reason" reason)
+                        list("maxGapResolved" maxResolved)
+                        list("changedDuringScan" nil))
+                      if(equal(reason "timeout")
+                        ACL_jsonObj(list("ok" 'false)
+                                    list("reason" "timeout")
+                                    list("error" "gap scan timed out"))
+                        ACL_geoBuildEnvelope("gap" meta sections scan note maxBytes)))))))))))))
 ; ============================================================
 ; 3. Global State
 ; ============================================================
@@ -479,20 +2869,21 @@ procedure(ACL_docCacheBudget(@optional (entry ACL_activeEntry))
     when(ctx fix(ctx * ACL_docCacheRatio))))
 
 procedure(ACL_findCutPoint(content needle budget)
-  ; Byte length of the prefix that ends at the LAST `needle`
-  ; occurrence at or before `budget`, or nil if none fits. `needle`
-  ; must begin with "\n"; the prefix keeps that newline so the
-  ; following line becomes the first dropped byte.
-  prog((scanStart bestEnd absStart)
-    scanStart = 1
-    while(scanStart <= strlen(content)
-      let(((rel nindex(substring(content scanStart) needle)))
-        unless(rel return(bestEnd))
-        absStart = scanStart + rel - 1
-        when(absStart > budget return(bestEnd))
-        bestEnd = absStart
-        scanStart = absStart + strlen(needle)))
-    return(bestEnd)))
+  ; Byte length of the prefix that ends at the LAST heading boundary at
+  ; or before `budget`, or nil if none fits. `needle` keeps the caller's
+  ; chapter ("\n# ") / section ("\n### ") spelling; the scan is a single
+  ; pass over the line starts with a running byte offset, so no
+  ; substring copies and no strlen() per iteration.
+  letseq(((chapter pcreMatchp("###" needle))
+          (pat if(chapter "^### " "^# "))
+          (off 1)
+          (best nil)
+          (line nil))
+    foreach(line parseString(content "\n")
+      when(and(off > 1 (off - 1) <= budget pcreMatchp(pat line))
+        best = off - 1)
+      off = off + strlen(line) + 1)
+    best))
 
 procedure(ACL_truncateDocContent(content budget)
   ; Truncate `content` to fit `budget` bytes, backing off to the most
@@ -544,7 +2935,8 @@ defvar(ACL_sessionPickerSelIdx 0)    ; last selection index reported by
                                      ; field-change event and doesn't
                                      ; carry the list's curValueInt).
 defvar(ACL_logContent nil)          ; accumulated log chunks (newest first)
-defvar(ACL_logUnflushed "")         ; log text to be flushed once ACL_sessionLogDir gets set
+defvar(ACL_logUnflushed "")
+defvar(ACL_logFlushTimer nil)      ; pending coalesced log flush         ; log text to be flushed once ACL_sessionLogDir gets set
 defvar(ACL_logTruncLimit 12500)    ; max chars shown in form field
 defvar(ACL_statusTruncLimit 200)   ; max chars for the status bar (sanity cap; STRFILLIN scrolls)
 defvar(ACL_logLineLimit 50)        ; max lines shown in form field
@@ -826,15 +3218,33 @@ procedure(ACL_logFilePath()
     strcat(ACL_sessionLogDir "log.txt")))
 
 procedure(ACL_logFileAppend(text)
-  ; Mirror a logWrite to disk so Full Log and restore both stay fast.
-  ; Buffer until the per-session dir exists.
+  ; Buffer log text. Disk and UI are flushed by ACL_logFileFlush on a
+  ; short one-shot timer so a delta storm does not open/close the log
+  ; file or rebuild the form once per token.
   ACL_logUnflushed = strcat(ACL_logUnflushed text)
-  letseq(((path ACL_logFilePath())
-          (fp when(path outfile(path "a"))))
-    when(fp
-      fprintf(fp "%s" ACL_logUnflushed)
-      close(fp)
-      ACL_logUnflushed = "")))
+  when(strlen(ACL_logUnflushed) > 8192
+    ACL_logFileFlush())
+  when(ACL_form ACL_logScheduleFlush()))
+
+procedure(ACL_logFileFlush()
+  ; Write the buffered text and repaint the panel in one shot.
+  let(((path ACL_logFilePath()))
+    when(and(path strlen(ACL_logUnflushed) > 0)
+      let(((fp outfile(path "a")))
+        when(fp
+          fprintf(fp "%s" ACL_logUnflushed)
+          close(fp)
+          ACL_logUnflushed = ""))))
+  when(ACL_form
+    axlFormSetField(ACL_form "chatlog" ACL_logTail(ACL_logLineLimit))))
+
+procedure(ACL_logFlushCB(@rest args)
+  ACL_logFlushTimer = nil
+  ACL_logFileFlush())
+
+procedure(ACL_logScheduleFlush()
+  unless(ACL_logFlushTimer
+    ACL_logFlushTimer = axlUIWTimerAdd(nil 60 t 'ACL_logFlushCB)))
 
 procedure(ACL_logEndsWithNL()
   ; True if the most recent log entry is a complete line. nil also
@@ -873,7 +3283,7 @@ procedure(ACL_logWrite(text @key (toFile t))
         when(toFile ACL_logFileAppend(rest))
         rest = nil)))
   when(ACL_form
-    axlFormSetField(ACL_form "chatlog" ACL_logTail(ACL_logLineLimit))))
+    ACL_logScheduleFlush()))
 
 procedure(ACL_logString()
   buildString(reverse(ACL_logContent) ""))
@@ -954,6 +3364,7 @@ procedure(ACL_showFullLog()
   ; The log file is written incrementally as messages stream in, so we
   ; just open it. The button is disabled (see ACL_refreshLogButtons)
   ; until ACL_sessionLogDir is set, so we don't need a fallback.
+  ACL_logFileFlush()
   let(((path ACL_logFilePath()))
     when(and(path isFile(path))
       axlUIViewFileCreate(path "Claude - Full Log" nil '(50 120) nil ACL_form))))
@@ -1579,6 +3990,7 @@ procedure(ACL_exitHandler(id status)
   when(ACL_form axlFormSetField(ACL_form "send" "Send")))
 
 procedure(ACL_stopAgent()
+  ACL_logFileFlush()
   ; Gate stopRequested on having a live process to kill, so a no-op
   ; stopAgent() doesn't silence the next spawn's unexpected exit.
   when(and(ACL_proc ipcIsAliveProcess(ACL_proc))
@@ -1841,22 +4253,32 @@ procedure(ACL_dispatchStreamLines(data label processLineFn)
   ; one bad line can't deadlock the handler, then a single check for
   ; an armed fallback retry (driver's stop+restart can't safely run
   ; from a nested dataHandler frame).
-  let((pos line)
+  ;
+  ; Split once per chunk instead of substring-ing the remainder per
+  ; line: a large tool_result chunk is hundreds of lines, and the old
+  ; loop copied the whole buffer once per newline.
+  let((buf lines endsNL line)
     when(ACL_enableRawLog
       let(((fp outfile(strcat(ACL_homeDir "raw.log") "a")))
         when(fp fprintf(fp "%s" data) close(fp))))
-    ACL_lineBuf = strcat(ACL_lineBuf data)
-    pos = nindex(ACL_lineBuf "\n")
-    while(pos
-      line = substring(ACL_lineBuf 1 (pos - 1))
-      ACL_lineBuf = or(substring(ACL_lineBuf (pos + 1)) "")
-      when(and(line strlen(line) > 0)
+    buf = strcat(ACL_lineBuf data)
+    endsNL = and(strlen(buf) > 0
+                 substring(buf strlen(buf) 1) == "\n")
+    lines = parseString(buf "\n")
+    if(and(null(endsNL) lines)
+      then
+        ; Last element is an incomplete line: keep it for the next chunk.
+        ACL_lineBuf = car(reverse(lines))
+        lines = reverse(cdr(reverse(lines)))
+      else
+        ACL_lineBuf = "")
+    foreach(line lines
+      when(strlen(line) > 0
         unless(errset(funcall(processLineFn line))
           ACL_streamErrorCount++
           printf("*Warning* ACL: %s stream error: %L\n"
             label errset.errset)
-          axlFlushDisplay()))
-      pos = nindex(ACL_lineBuf "\n"))
+          axlFlushDisplay())))
     when(ACL_fallbackRetryPending
       ACL_fallbackRetry())))
 
@@ -3801,6 +6223,8 @@ procedure(ACL_readyStatus()
 procedure(ACL_onResponseComplete()
   ACL_responseBuf = ""
   ACL_busy = nil
+  ; The 60ms coalescer may still hold the tail of the turn.
+  ACL_logFileFlush()
   ; Display queue drains in lockstep with what the transport
   ; delivered. Codex: successful steers bank entries to flush at the
   ; next item/started (so the user sees "You: ..." land alongside the

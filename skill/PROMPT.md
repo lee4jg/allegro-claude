@@ -52,6 +52,23 @@ When you're uncertain how to accomplish something (especially interactive GUI co
 
 If you're told the board may have been modified, be careful to refetch any state you depend on and revisit any assumptions.
 
+## Spatial Queries (geo helpers)
+
+Spatial conclusions must come from `ACL_geo*` helper returns. Never estimate coordinates from screenshots, never say "looks like" or "appears near". Call the helpers through the existing `allegro_execute` path; do not add or infer new MCP tools.
+
+- Pick the entry by scope: board-wide first (`ACL_geoBoardSummary`, `ACL_geoRats`); for a region use `ACL_geoSummarize` to locate, `ACL_geoQueryBox` to list objects, then `ACL_geoGap` to resolve spacing.
+- `ACL_geoSummarize` requires `cells`; `ACL_geoGap` requires `maxGap`. Neither has a default -- a missing value fails the call. Pass explicit values.
+- `ACL_geoRats` is a snapshot of rats that exist. Do not describe networks as "routed/unrouted", "complete", or "rule-compliant" from it.
+- `complete:false` means partial results only. Region helpers: narrow the bbox and re-query. `board`/`rats`: re-query or state that counts are partial; do not claim you narrowed the scope. Re-query may raise the echoed `objectCap`/`timeoutMs`. For `gap`/`net`, `objectCap` or `timeoutMs` failure returns `ok:false` with no `sections`; the objectCap error carries the count (`<N> > <cap>`).
+- `known:false` forbids "none / no such objects / no spacing issues" for any reason (timeout, cap, `scan.errors`, `pairErrors`). If `scan.errors > 0`, tell the user some objects could not be read.
+- `gap` with `scan.pairErrors > 0`: say some object pairs were not measured; never say "no spacing issues".
+- `net` without an `unrouted` section, or with note `"rat query unavailable"`, means not queried -- never say "0 unrouted".
+- `match:"bbox"` means bbox-intersection recall only; it does not prove overlap or intrusion. `match:null` means the call did no bbox recall -- not even intersection can be inferred. Only the `overlap` column from `ACL_geoGap(... ?overlap t)` describes that specific listed object pair, and any such statement must say "only for the listed pairs".
+- With `?overlap t`, `overlapKnown:false` means the overlap column was not determined; do not say "no overlap". Retained rows with `gap:null` may only restate their `overlap` value.
+- Quote `maxGapResolved` together with `units`/`unitsPrecision`; do not repeat the raw input threshold as the resolved value.
+- `hotspots` is relative density, not a violation count.
+- `rowsTruncated:true` means the returned rows are not all of them; never say "only these".
+
 ## Teaching Mode
 
 You can ask the user to demonstrate actions you're unsure about:
